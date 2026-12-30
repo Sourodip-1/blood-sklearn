@@ -1,0 +1,641 @@
+namespace sklearn
+
+// ============================================================================
+// blood_sklearn v0.2 Ergonomic Layer (zero external deps, zero breaking changes)
+//   - ClassifData / RegData containers with .split(test_size, seed)
+//   - Zero-dep RFC-4180 CSV loaders (load_csv_classif / load_csv_reg)
+//   - .default() + fluent .with_*() builders on flagship estimators
+//   - Uniform .score(x, y) & .fit_predict(x) methods
+//   - Composable ClfPipeline / RegPipeline & cross_val_score_clf
+//   - classification_report(y_true, y_pred)
+// ============================================================================
+
+// --- Dataset containers ------------------------------------------------------
+pub struct ClassifData {
+    pub x: Matrix,
+    pub y: Vec<u64>,
+    pub class_names: Vec<str>,
+}
+
+pub struct RegData {
+    pub x: Matrix,
+    pub y: Vec<f64>,
+}
+
+pub fn ClassifData.split(est: ClassifData, test_size: f64, seed: u64) -> (ClassifData, ClassifData) {
+    let (x_tr, x_te, y_tr, y_te) = train_test_split_cls(est.x, est.y.view_of(), test_size, seed)
+    let names_tr: Vec<str> = Vec.with_capacity<str>(est.class_names.len())
+    let names_te: Vec<str> = Vec.with_capacity<str>(est.class_names.len())
+    for i in 0u64..est.class_names.len() {
+        names_tr.push(est.class_names[i].clone())
+        names_te.push(est.class_names[i].clone())
+    }
+    (
+        ClassifData { x: x_tr, y: y_tr, class_names: names_tr },
+        ClassifData { x: x_te, y: y_te, class_names: names_te },
+    )
+}
+
+pub fn RegData.split(est: RegData, test_size: f64, seed: u64) -> (RegData, RegData) {
+    let (x_tr, x_te, y_tr, y_te) = train_test_split_reg(est.x, est.y.view_of(), test_size, seed)
+    (RegData { x: x_tr, y: y_tr }, RegData { x: x_te, y: y_te })
+}
+
+pub fn make_classification_data(n_samples: u64, n_features: u64, n_classes: u64, seed: u64) -> ClassifData {
+    let n_inf = std.num.min(n_features, std.num.max(2u64, n_features * 2u64 / 3u64))
+    let (x, y) = make_classification(n_samples, n_features, n_inf, n_classes, 2.0f64, seed)
+    ClassifData { x, y, class_names: Vec.new<str>() }
+}
+
+pub fn make_regression_data(n_samples: u64, n_features: u64, noise: f64, seed: u64) -> RegData {
+    let n_inf = std.num.min(n_features, std.num.max(1u64, n_features * 2u64 / 3u64))
+    let (x, y, _w) = make_regression(n_samples, n_features, n_inf, noise, seed)
+    RegData { x, y }
+}
+
+pub fn make_moons_data(n_samples: u64, noise: f64, seed: u64) -> ClassifData {
+    let (x, y) = make_moons(n_samples, noise, seed)
+    ClassifData { x, y, class_names: Vec.new<str>() }
+}
+
+pub fn make_blobs_data(n_samples: u64, n_features: u64, n_centers: u64, seed: u64) -> ClassifData {
+    let (x, y, _c) = make_blobs(n_samples, n_features, n_centers, 1.0f64, seed)
+    ClassifData { x, y, class_names: Vec.new<str>() }
+}
+
+// --- Zero-dependency RFC-4180 CSV parser ------------------------------------
+priv fn parse_csv_row(line: str) -> Vec<str> {
+    let fields: Vec<str> = Vec.new<str>()
+    let cur = std.bytes.Bytes.with_capacity(64u64)
+    let in_quotes = false
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        let ch = line.byte(i)
+        if in_quotes {
+            if ch == 34u8 { // '"'
+                if i + 1u64 < n && line.byte(i + 1u64) == 34u8 {
+                    cur.push_byte(34u8)
+                    i = i + 2u64
+                    continue
+                }
+                in_quotes = false
+                i = i + 1u64
+                continue
+            }
+            cur.push_byte(ch)
+            i = i + 1u64
+            continue
+        }
+        if ch == 34u8 && cur.len() == 0u64 {
+            in_quotes = true
+            i = i + 1u64
+            continue
+        }
+        if ch == 44u8 { // ','
+            let s = cur.to_str() catch { _ => "" }
+            fields.push(s.trim())
+            cur.clear()
+            i = i + 1u64
+            continue
+        }
+        if ch != 13u8 { // ignore CR in CRLF
+            cur.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    let last = cur.to_str() catch { _ => "" }
+    fields.push(last.trim())
+    fields
+}
+
+priv fn parse_num_or_nan(s: str) -> f64 {
+    let t = s.trim()
+    if t.len() == 0u64 { return std.f64.NAN }
+    let low = std.text.ascii_lower_str(t)
+    if low == "nan" || low == "na" || low == "null" || low == "?" {
+        return std.f64.NAN
+    }
+    std.num.parse_f64(t) catch { _ => std.f64.NAN }
+}
+
+pub fn load_csv_reg(
+    path: str,
+    target_col: u64,
+    has_header: bool,
+) -> RegData needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SklearnError } {
+    let raw = std.sys.Fs.read_text(path)?
+    let lines = raw.split("\n")
+    let start: u64 = if has_header { 1u64 } else { 0u64 }
+    let rows_x: Vec<f64> = Vec.new<f64>()
+    let rows_y: Vec<f64> = Vec.new<f64>()
+    let d: u64 = 0u64
+    let n_rows: u64 = 0u64
+    for li in start..lines.len() {
+        let ln = lines[li].trim()
+        if ln.len() == 0u64 { continue }
+        let cols = parse_csv_row(ln)
+        if cols.len() < 2u64 || target_col >= cols.len() {
+            fail sk_err("load_csv_reg: invalid row or target_col at line ${li + 1u64}")
+        }
+        let cur_d = cols.len() - 1u64
+        if n_rows == 0u64 {
+            d = cur_d
+        } else if cur_d != d {
+            fail sk_err("load_csv_reg: inconsistent column count at line ${li + 1u64}")
+        }
+        for c in 0u64..cols.len() {
+            let val = parse_num_or_nan(cols[c])
+            if c == target_col {
+                rows_y.push(val)
+            } else {
+                rows_x.push(val)
+            }
+        }
+        n_rows = n_rows + 1u64
+    }
+    if n_rows == 0u64 { fail sk_err("load_csv_reg: empty CSV") }
+    RegData { x: Matrix { rows: n_rows, cols: d, data: rows_x }, y: rows_y }
+}
+
+pub fn load_csv_classif(
+    path: str,
+    target_col: u64,
+    has_header: bool,
+) -> ClassifData needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SklearnError } {
+    let raw = std.sys.Fs.read_text(path)?
+    let lines = raw.split("\n")
+    let start: u64 = if has_header { 1u64 } else { 0u64 }
+    let rows_x: Vec<f64> = Vec.new<f64>()
+    let rows_y: Vec<u64> = Vec.new<u64>()
+    let class_names: Vec<str> = Vec.new<str>()
+    let label_map: Map<str, u64> = Map.new<str, u64>()
+    let d: u64 = 0u64
+    let n_rows: u64 = 0u64
+    for li in start..lines.len() {
+        let ln = lines[li].trim()
+        if ln.len() == 0u64 { continue }
+        let cols = parse_csv_row(ln)
+        if cols.len() < 2u64 || target_col >= cols.len() {
+            fail sk_err("load_csv_classif: invalid row or target_col at line ${li + 1u64}")
+        }
+        let cur_d = cols.len() - 1u64
+        if n_rows == 0u64 {
+            d = cur_d
+        } else if cur_d != d {
+            fail sk_err("load_csv_classif: inconsistent column count at line ${li + 1u64}")
+        }
+        for c in 0u64..cols.len() {
+            if c == target_col {
+                let lbl = cols[c].clone()
+                if label_map.lookup(lbl) is .Some(id) {
+                    rows_y.push(id)
+                } else {
+                    let next_id = class_names.len()
+                    label_map.insert(lbl.clone(), next_id)
+                    class_names.push(lbl)
+                    rows_y.push(next_id)
+                }
+            } else {
+                rows_x.push(parse_num_or_nan(cols[c]))
+            }
+        }
+        n_rows = n_rows + 1u64
+    }
+    if n_rows == 0u64 { fail sk_err("load_csv_classif: empty CSV") }
+    ClassifData { x: Matrix { rows: n_rows, cols: d, data: rows_x }, y: rows_y, class_names }
+}
+
+// --- Defaults & Fluent Builders (matching scikit-learn defaults) ------------
+pub fn LinearRegression.default() -> LinearRegression { LinearRegression.new(true) }
+
+pub fn Ridge.default() -> Ridge { Ridge.new(1.0f64, true) }
+pub fn Ridge.with_alpha(move est: Ridge, alpha: f64) -> Ridge { est.alpha = alpha; est }
+pub fn Ridge.with_intercept(move est: Ridge, fit_intercept: bool) -> Ridge { est.fit_intercept = fit_intercept; est }
+
+pub fn Lasso.default() -> Lasso { Lasso.new(1.0f64, 1000u64, 1e-4f64) }
+pub fn Lasso.with_alpha(move est: Lasso, alpha: f64) -> Lasso { est.inner.alpha = alpha; est }
+pub fn Lasso.with_max_iter(move est: Lasso, max_iter: u64) -> Lasso { est.inner.max_iter = max_iter; est }
+
+pub fn LogisticRegression.default() -> LogisticRegression { LogisticRegression.new(1.0f64, 200u64, 1e-4f64) }
+pub fn LogisticRegression.with_c(move est: LogisticRegression, c_reg: f64) -> LogisticRegression { est.c_reg = c_reg; est }
+pub fn LogisticRegression.with_max_iter(move est: LogisticRegression, max_iter: u64) -> LogisticRegression { est.max_iter = max_iter; est }
+pub fn LogisticRegression.with_tol(move est: LogisticRegression, tol: f64) -> LogisticRegression { est.tol = tol; est }
+
+pub fn DecisionTreeClassifier.default() -> DecisionTreeClassifier {
+    DecisionTreeClassifier.new(.Gini, 16u64, 2u64, 1u64, 0u64, 42u64)
+}
+pub fn DecisionTreeClassifier.with_max_depth(move est: DecisionTreeClassifier, max_depth: u64) -> DecisionTreeClassifier { est.max_depth = max_depth; est }
+pub fn DecisionTreeClassifier.with_criterion(move est: DecisionTreeClassifier, crit: TreeCriterion) -> DecisionTreeClassifier { est.criterion = crit; est }
+pub fn DecisionTreeClassifier.with_min_samples_leaf(move est: DecisionTreeClassifier, m: u64) -> DecisionTreeClassifier { est.min_samples_leaf = m; est }
+pub fn DecisionTreeClassifier.with_seed(move est: DecisionTreeClassifier, seed: u64) -> DecisionTreeClassifier { est.seed = seed; est }
+
+pub fn DecisionTreeRegressor.default() -> DecisionTreeRegressor {
+    DecisionTreeRegressor.new(16u64, 2u64, 1u64, 0u64, 42u64)
+}
+pub fn DecisionTreeRegressor.with_max_depth(move est: DecisionTreeRegressor, max_depth: u64) -> DecisionTreeRegressor { est.max_depth = max_depth; est }
+pub fn DecisionTreeRegressor.with_min_samples_leaf(move est: DecisionTreeRegressor, m: u64) -> DecisionTreeRegressor { est.min_samples_leaf = m; est }
+pub fn DecisionTreeRegressor.with_seed(move est: DecisionTreeRegressor, seed: u64) -> DecisionTreeRegressor { est.seed = seed; est }
+
+pub fn RandomForestClassifier.default() -> RandomForestClassifier { RandomForestClassifier.new(100u64, 16u64, 42u64) }
+pub fn RandomForestClassifier.with_trees(move est: RandomForestClassifier, n: u64) -> RandomForestClassifier { est.n_estimators = n; est }
+pub fn RandomForestClassifier.with_max_depth(move est: RandomForestClassifier, d: u64) -> RandomForestClassifier { est.max_depth = d; est }
+pub fn RandomForestClassifier.with_extra_trees(move est: RandomForestClassifier, extra: bool) -> RandomForestClassifier { est.extra_trees = extra; est }
+pub fn RandomForestClassifier.with_seed(move est: RandomForestClassifier, seed: u64) -> RandomForestClassifier { est.seed = seed; est }
+
+pub fn RandomForestRegressor.default() -> RandomForestRegressor { RandomForestRegressor.new(100u64, 16u64, 42u64) }
+pub fn RandomForestRegressor.with_trees(move est: RandomForestRegressor, n: u64) -> RandomForestRegressor { est.n_estimators = n; est }
+pub fn RandomForestRegressor.with_max_depth(move est: RandomForestRegressor, d: u64) -> RandomForestRegressor { est.max_depth = d; est }
+pub fn RandomForestRegressor.with_seed(move est: RandomForestRegressor, seed: u64) -> RandomForestRegressor { est.seed = seed; est }
+
+pub fn HistGradientBoostingClassifier.default() -> HistGradientBoostingClassifier {
+    HistGradientBoostingClassifier.new(100u64, 0.1f64, 6u64, 31u64)
+}
+pub fn HistGradientBoostingClassifier.with_max_iter(move est: HistGradientBoostingClassifier, n: u64) -> HistGradientBoostingClassifier { est.max_iter = n; est }
+pub fn HistGradientBoostingClassifier.with_lr(move est: HistGradientBoostingClassifier, lr: f64) -> HistGradientBoostingClassifier { est.learning_rate = lr; est }
+pub fn HistGradientBoostingClassifier.with_max_depth(move est: HistGradientBoostingClassifier, d: u64) -> HistGradientBoostingClassifier { est.max_depth = d; est }
+pub fn HistGradientBoostingClassifier.with_max_leaf_nodes(move est: HistGradientBoostingClassifier, l: u64) -> HistGradientBoostingClassifier { est.max_leaf_nodes = l; est }
+
+pub fn HistGradientBoostingRegressor.default() -> HistGradientBoostingRegressor {
+    HistGradientBoostingRegressor.new(100u64, 0.1f64, 6u64, 31u64)
+}
+pub fn HistGradientBoostingRegressor.with_max_iter(move est: HistGradientBoostingRegressor, n: u64) -> HistGradientBoostingRegressor { est.max_iter = n; est }
+pub fn HistGradientBoostingRegressor.with_lr(move est: HistGradientBoostingRegressor, lr: f64) -> HistGradientBoostingRegressor { est.learning_rate = lr; est }
+pub fn HistGradientBoostingRegressor.with_max_depth(move est: HistGradientBoostingRegressor, d: u64) -> HistGradientBoostingRegressor { est.max_depth = d; est }
+pub fn HistGradientBoostingRegressor.with_max_leaf_nodes(move est: HistGradientBoostingRegressor, l: u64) -> HistGradientBoostingRegressor { est.max_leaf_nodes = l; est }
+
+pub fn SVC.default() -> SVC { SVC.new(1.0f64, .Rbf, -1.0f64) }
+pub fn SVC.with_c(move est: SVC, c_reg: f64) -> SVC { est.c_reg = c_reg; est }
+pub fn SVC.with_kernel(move est: SVC, ktype: KernelType) -> SVC { est.ktype = ktype; est }
+pub fn SVC.with_gamma(move est: SVC, gamma: f64) -> SVC { est.gamma = gamma; est }
+
+pub fn KNeighborsClassifier.default() -> KNeighborsClassifier { KNeighborsClassifier.new(5u64, false) }
+pub fn KNeighborsClassifier.with_k(move est: KNeighborsClassifier, k: u64) -> KNeighborsClassifier { est.k = k; est }
+pub fn KNeighborsClassifier.with_distance_weights(move est: KNeighborsClassifier, w: bool) -> KNeighborsClassifier { est.distance_weighted = w; est }
+
+pub fn KNeighborsRegressor.default() -> KNeighborsRegressor { KNeighborsRegressor.new(5u64, false) }
+pub fn KNeighborsRegressor.with_k(move est: KNeighborsRegressor, k: u64) -> KNeighborsRegressor { est.k = k; est }
+pub fn KNeighborsRegressor.with_distance_weights(move est: KNeighborsRegressor, w: bool) -> KNeighborsRegressor { est.distance_weighted = w; est }
+
+pub fn KMeans.default(k: u64) -> KMeans { KMeans.new(k, 300u64, 10u64, 42u64) }
+pub fn KMeans.with_max_iter(move est: KMeans, m: u64) -> KMeans { est.max_iter = m; est }
+pub fn KMeans.with_n_init(move est: KMeans, n: u64) -> KMeans { est.n_init = n; est }
+pub fn KMeans.with_seed(move est: KMeans, s: u64) -> KMeans { est.seed = s; est }
+
+pub fn PCA.default(n_components: u64) -> PCA { PCA.new(n_components) }
+
+pub fn MLPClassifier.default() -> MLPClassifier { MLPClassifier.new(128u64, 64u64, 30u64, 0.003f32, 42u64) }
+pub fn MLPClassifier.with_hidden(move est: MLPClassifier, h: u64) -> MLPClassifier { est.hidden_size = h; est }
+pub fn MLPClassifier.with_epochs(move est: MLPClassifier, e: u64) -> MLPClassifier { est.max_iter = e; est }
+pub fn MLPClassifier.with_batch_size(move est: MLPClassifier, b: u64) -> MLPClassifier { est.batch_size = b; est }
+pub fn MLPClassifier.with_lr(move est: MLPClassifier, lr: f32) -> MLPClassifier { est.learning_rate = lr; est }
+pub fn MLPClassifier.with_seed(move est: MLPClassifier, s: u64) -> MLPClassifier { est.seed = s; est }
+
+pub fn GaussianNB.default() -> GaussianNB { GaussianNB.new(1e-9f64) }
+
+// --- Uniform .score() & .fit_predict() methods ------------------------------
+pub fn LogisticRegression.score(est: LogisticRegression, x: Matrix, y: [u64]) -> f64 {
+    let p = est.predict(x)
+    accuracy_score(y, p.view_of())
+}
+pub fn DecisionTreeClassifier.score(est: DecisionTreeClassifier, x: Matrix, y: [u64]) -> f64 {
+    let p = est.predict(x)
+    accuracy_score(y, p.view_of())
+}
+pub fn RandomForestClassifier.score(est: RandomForestClassifier, x: Matrix, y: [u64]) -> f64 needs { std.tasks.Tasks } {
+    let p = est.predict(x)
+    accuracy_score(y, p.view_of())
+}
+pub fn HistGradientBoostingClassifier.score(est: HistGradientBoostingClassifier, x: Matrix, y: [u64]) -> f64 {
+    let p = est.predict(x)
+    accuracy_score(y, p.view_of())
+}
+pub fn SVC.score(est: SVC, x: Matrix, y: [u64]) -> f64 {
+    let p = est.predict(x)
+    accuracy_score(y, p.view_of())
+}
+pub fn KNeighborsClassifier.score(est: KNeighborsClassifier, x: Matrix, y: [u64]) -> f64 needs { std.tasks.Tasks } {
+    let p = est.predict(x)
+    accuracy_score(y, p.view_of())
+}
+pub fn MLPClassifier.score(est: MLPClassifier, x: Matrix, y: [u64]) -> f64 needs { std.tasks.Tasks } {
+    let p = est.predict(x)
+    accuracy_score(y, p.view_of())
+}
+pub fn GaussianNB.score(est: GaussianNB, x: Matrix, y: [u64]) -> f64 {
+    let p = est.predict(x)
+    accuracy_score(y, p.view_of())
+}
+pub fn LinearRegression.score(est: LinearRegression, x: Matrix, y: [f64]) -> f64 {
+    let p = est.predict(x)
+    r2_score(y, p.view_of())
+}
+pub fn Ridge.score(est: Ridge, x: Matrix, y: [f64]) -> f64 {
+    let p = est.predict(x)
+    r2_score(y, p.view_of())
+}
+pub fn Lasso.score(est: Lasso, x: Matrix, y: [f64]) -> f64 {
+    let p = est.predict(x)
+    r2_score(y, p.view_of())
+}
+pub fn DecisionTreeRegressor.score(est: DecisionTreeRegressor, x: Matrix, y: [f64]) -> f64 {
+    let p = est.predict(x)
+    r2_score(y, p.view_of())
+}
+pub fn RandomForestRegressor.score(est: RandomForestRegressor, x: Matrix, y: [f64]) -> f64 {
+    let p = est.predict(x)
+    r2_score(y, p.view_of())
+}
+pub fn HistGradientBoostingRegressor.score(est: HistGradientBoostingRegressor, x: Matrix, y: [f64]) -> f64 {
+    let p = est.predict(x)
+    r2_score(y, p.view_of())
+}
+pub fn KNeighborsRegressor.score(est: KNeighborsRegressor, x: Matrix, y: [f64]) -> f64 needs { std.tasks.Tasks } {
+    let p = est.predict(x)
+    r2_score(y, p.view_of())
+}
+pub fn KMeans.fit_predict(mut est: KMeans, x: Matrix) -> Vec<u64> needs { std.tasks.Tasks } {
+    est.fit(x)
+    let out: Vec<u64> = Vec.with_capacity<u64>(est.labels.len())
+    for i in 0u64..est.labels.len() { out.push(est.labels[i]) }
+    out
+}
+
+// --- Composable ClfPipeline & RegPipeline ------------------------------------
+@derive(Copy)
+pub enum PipeStep {
+    ImputeMean,
+    ImputeMedian,
+    StdScale,
+    MinMaxScale,
+    RobustScale,
+    Pca { n_components: u64 },
+}
+
+@derive(Copy)
+pub enum ClfHead {
+    LogReg { c_reg: f64, max_iter: u64 },
+    RF { n_estimators: u64, max_depth: u64, seed: u64 },
+    HistGBT { max_iter: u64, lr: f64, max_depth: u64 },
+    KNN { k: u64, distance_weighted: bool },
+    SvmRbf { c_reg: f64 },
+    GNB,
+}
+
+@derive(Copy)
+pub enum RegHead {
+    LinReg,
+    RidgeM { alpha: f64 },
+    LassoM { alpha: f64 },
+    RFReg { n_estimators: u64, max_depth: u64, seed: u64 },
+    HistGBTReg { max_iter: u64, lr: f64, max_depth: u64 },
+}
+
+priv struct FittedStep {
+    pub kind: PipeStep,
+    pub imputer: SimpleImputer,
+    pub std_sc: StandardScaler,
+    pub mm_sc: MinMaxScaler,
+    pub rob_sc: RobustScaler,
+    pub pca: PCA,
+}
+
+priv fn fit_step(kind: PipeStep, x: Matrix) -> (FittedStep, Matrix) needs { std.tasks.Tasks } {
+    let fs = FittedStep {
+        kind,
+        imputer: SimpleImputer.new(.Mean, 0.0f64),
+        std_sc: StandardScaler.new(),
+        mm_sc: MinMaxScaler.new(0.0f64, 1.0f64),
+        rob_sc: RobustScaler.new(),
+        pca: PCA.new(1u64),
+    }
+    let out = match kind {
+        .ImputeMean => { fs.imputer = SimpleImputer.new(.Mean, 0.0f64); fs.imputer.fit_transform(x) }
+        .ImputeMedian => { fs.imputer = SimpleImputer.new(.Median, 0.0f64); fs.imputer.fit_transform(x) }
+        .StdScale => fs.std_sc.fit_transform(x)
+        .MinMaxScale => fs.mm_sc.fit_transform(x)
+        .RobustScale => fs.rob_sc.fit_transform(x)
+        .Pca { n_components } => { fs.pca = PCA.new(n_components); fs.pca.fit_transform(x, 42u64) }
+    }
+    (fs, out)
+}
+
+priv fn transform_step(fs: FittedStep, x: Matrix) -> Matrix needs { std.tasks.Tasks } {
+    match fs.kind {
+        .ImputeMean => fs.imputer.transform(x)
+        .ImputeMedian => fs.imputer.transform(x)
+        .StdScale => fs.std_sc.transform(x)
+        .MinMaxScale => fs.mm_sc.transform(x)
+        .RobustScale => fs.rob_sc.transform(x)
+        .Pca { n_components: _ } => fs.pca.transform(x)
+    }
+}
+
+pub struct ClfPipeline {
+    pub steps: Vec<PipeStep>,
+    pub head: ClfHead,
+    fitted_steps: Vec<FittedStep>,
+    lr: LogisticRegression,
+    rf: RandomForestClassifier,
+    hgb: HistGradientBoostingClassifier,
+    knn: KNeighborsClassifier,
+    svc: SVC,
+    gnb: GaussianNB,
+}
+
+pub fn ClfPipeline.new() -> ClfPipeline {
+    ClfPipeline {
+        steps: Vec.new<PipeStep>(),
+        head: .LogReg { c_reg: 1.0f64, max_iter: 200u64 },
+        fitted_steps: Vec.new<FittedStep>(),
+        lr: LogisticRegression.default(),
+        rf: RandomForestClassifier.default(),
+        hgb: HistGradientBoostingClassifier.default(),
+        knn: KNeighborsClassifier.default(),
+        svc: SVC.default(),
+        gnb: GaussianNB.default(),
+    }
+}
+
+pub fn ClfPipeline.impute(move est: ClfPipeline) -> ClfPipeline { est.steps.push(.ImputeMean); est }
+pub fn ClfPipeline.impute_median(move est: ClfPipeline) -> ClfPipeline { est.steps.push(.ImputeMedian); est }
+pub fn ClfPipeline.scale(move est: ClfPipeline) -> ClfPipeline { est.steps.push(.StdScale); est }
+pub fn ClfPipeline.minmax(move est: ClfPipeline) -> ClfPipeline { est.steps.push(.MinMaxScale); est }
+pub fn ClfPipeline.robust(move est: ClfPipeline) -> ClfPipeline { est.steps.push(.RobustScale); est }
+pub fn ClfPipeline.pca(move est: ClfPipeline, n_components: u64) -> ClfPipeline { est.steps.push(.Pca { n_components }); est }
+pub fn ClfPipeline.logreg(move est: ClfPipeline, c_reg: f64) -> ClfPipeline { est.head = .LogReg { c_reg, max_iter: 200u64 }; est }
+pub fn ClfPipeline.rf(move est: ClfPipeline, n_estimators: u64) -> ClfPipeline { est.head = .RF { n_estimators, max_depth: 16u64, seed: 42u64 }; est }
+pub fn ClfPipeline.histgbt(move est: ClfPipeline, max_iter: u64) -> ClfPipeline { est.head = .HistGBT { max_iter, lr: 0.1f64, max_depth: 6u64 }; est }
+pub fn ClfPipeline.knn(move est: ClfPipeline, k: u64) -> ClfPipeline { est.head = .KNN { k, distance_weighted: true }; est }
+pub fn ClfPipeline.svc(move est: ClfPipeline, c_reg: f64) -> ClfPipeline { est.head = .SvmRbf { c_reg }; est }
+pub fn ClfPipeline.gnb(move est: ClfPipeline) -> ClfPipeline { est.head = .GNB; est }
+
+pub fn ClfPipeline.fit(mut est: ClfPipeline, x: Matrix, y: [u64]) needs { std.tasks.Tasks } {
+    est.fitted_steps.clear()
+    let cur = Matrix.clone_mat(x)
+    for i in 0u64..est.steps.len() {
+        let (fs, nxt) = fit_step(est.steps[i], cur)
+        est.fitted_steps.push(fs)
+        cur = nxt
+    }
+    match est.head {
+        .LogReg { c_reg, max_iter } => { est.lr = LogisticRegression.new(c_reg, max_iter, 1e-4f64); est.lr.fit(cur, y) }
+        .RF { n_estimators, max_depth, seed } => { est.rf = RandomForestClassifier.new(n_estimators, max_depth, seed); est.rf.fit(cur, y) }
+        .HistGBT { max_iter, lr, max_depth } => { est.hgb = HistGradientBoostingClassifier.new(max_iter, lr, max_depth, 31u64); est.hgb.fit(cur, y) }
+        .KNN { k, distance_weighted } => { est.knn = KNeighborsClassifier.new(k, distance_weighted); est.knn.fit(cur, y) }
+        .SvmRbf { c_reg } => { est.svc = SVC.new(c_reg, .Rbf, -1.0f64); est.svc.fit(cur, y) }
+        .GNB => { est.gnb = GaussianNB.default(); est.gnb.fit(cur, y) }
+    }
+}
+
+pub fn ClfPipeline.predict(est: ClfPipeline, x: Matrix) -> Vec<u64> needs { std.tasks.Tasks } {
+    let cur = Matrix.clone_mat(x)
+    for i in 0u64..est.fitted_steps.len() {
+        cur = transform_step(est.fitted_steps[i], cur)
+    }
+    match est.head {
+        .LogReg { c_reg: _, max_iter: _ } => est.lr.predict(cur)
+        .RF { n_estimators: _, max_depth: _, seed: _ } => est.rf.predict(cur)
+        .HistGBT { max_iter: _, lr: _, max_depth: _ } => est.hgb.predict(cur)
+        .KNN { k: _, distance_weighted: _ } => est.knn.predict(cur)
+        .SvmRbf { c_reg: _ } => est.svc.predict(cur)
+        .GNB => est.gnb.predict(cur)
+    }
+}
+
+pub fn ClfPipeline.score(est: ClfPipeline, x: Matrix, y: [u64]) -> f64 needs { std.tasks.Tasks } {
+    let p = est.predict(x)
+    accuracy_score(y, p.view_of())
+}
+
+pub struct RegPipeline {
+    pub steps: Vec<PipeStep>,
+    pub head: RegHead,
+    fitted_steps: Vec<FittedStep>,
+    lin: LinearRegression,
+    rg: Ridge,
+    las: Lasso,
+    rf: RandomForestRegressor,
+    hgb: HistGradientBoostingRegressor,
+}
+
+pub fn RegPipeline.new() -> RegPipeline {
+    RegPipeline {
+        steps: Vec.new<PipeStep>(),
+        head: .RidgeM { alpha: 1.0f64 },
+        fitted_steps: Vec.new<FittedStep>(),
+        lin: LinearRegression.default(),
+        rg: Ridge.default(),
+        las: Lasso.default(),
+        rf: RandomForestRegressor.default(),
+        hgb: HistGradientBoostingRegressor.default(),
+    }
+}
+
+pub fn RegPipeline.impute(move est: RegPipeline) -> RegPipeline { est.steps.push(.ImputeMean); est }
+pub fn RegPipeline.scale(move est: RegPipeline) -> RegPipeline { est.steps.push(.StdScale); est }
+pub fn RegPipeline.minmax(move est: RegPipeline) -> RegPipeline { est.steps.push(.MinMaxScale); est }
+pub fn RegPipeline.pca(move est: RegPipeline, n_components: u64) -> RegPipeline { est.steps.push(.Pca { n_components }); est }
+pub fn RegPipeline.linreg(move est: RegPipeline) -> RegPipeline { est.head = .LinReg; est }
+pub fn RegPipeline.ridge(move est: RegPipeline, alpha: f64) -> RegPipeline { est.head = .RidgeM { alpha }; est }
+pub fn RegPipeline.lasso(move est: RegPipeline, alpha: f64) -> RegPipeline { est.head = .LassoM { alpha }; est }
+pub fn RegPipeline.rf(move est: RegPipeline, n_estimators: u64) -> RegPipeline { est.head = .RFReg { n_estimators, max_depth: 16u64, seed: 42u64 }; est }
+pub fn RegPipeline.histgbt(move est: RegPipeline, max_iter: u64) -> RegPipeline { est.head = .HistGBTReg { max_iter, lr: 0.1f64, max_depth: 6u64 }; est }
+
+pub fn RegPipeline.fit(mut est: RegPipeline, x: Matrix, y: [f64]) needs { std.tasks.Tasks } fails { SklearnError } {
+    est.fitted_steps.clear()
+    let cur = Matrix.clone_mat(x)
+    for i in 0u64..est.steps.len() {
+        let (fs, nxt) = fit_step(est.steps[i], cur)
+        est.fitted_steps.push(fs)
+        cur = nxt
+    }
+    match est.head {
+        .LinReg => { est.lin = LinearRegression.default(); est.lin.fit(cur, y)? }
+        .RidgeM { alpha } => { est.rg = Ridge.new(alpha, true); est.rg.fit(cur, y)? }
+        .LassoM { alpha } => { est.las = Lasso.new(alpha, 1000u64, 1e-4f64); est.las.fit(cur, y) }
+        .RFReg { n_estimators, max_depth, seed } => { est.rf = RandomForestRegressor.new(n_estimators, max_depth, seed); est.rf.fit(cur, y) }
+        .HistGBTReg { max_iter, lr, max_depth } => { est.hgb = HistGradientBoostingRegressor.new(max_iter, lr, max_depth, 31u64); est.hgb.fit(cur, y) }
+    }
+}
+
+pub fn RegPipeline.predict(est: RegPipeline, x: Matrix) -> Vec<f64> needs { std.tasks.Tasks } {
+    let cur = Matrix.clone_mat(x)
+    for i in 0u64..est.fitted_steps.len() {
+        cur = transform_step(est.fitted_steps[i], cur)
+    }
+    match est.head {
+        .LinReg => est.lin.predict(cur)
+        .RidgeM { alpha: _ } => est.rg.predict(cur)
+        .LassoM { alpha: _ } => est.las.predict(cur)
+        .RFReg { n_estimators: _, max_depth: _, seed: _ } => est.rf.predict(cur)
+        .HistGBTReg { max_iter: _, lr: _, max_depth: _ } => est.hgb.predict(cur)
+    }
+}
+
+pub fn RegPipeline.score(est: RegPipeline, x: Matrix, y: [f64]) -> f64 needs { std.tasks.Tasks } {
+    let p = est.predict(x)
+    r2_score(y, p.view_of())
+}
+
+// --- General Stratified Cross-Validation & Classification Report ------------
+pub fn cross_val_score_clf(
+    head: ClfHead,
+    scale_features: bool,
+    x: Matrix,
+    y: [u64],
+    n_splits: u64,
+    seed: u64,
+) -> Vec<f64> needs { std.tasks.Tasks } {
+    let folds = stratified_kfold_splits(y, n_splits, seed)
+    let scores: Vec<f64> = Vec.with_capacity<f64>(folds.len())
+    for f in 0u64..folds.len() {
+        let tr = folds[f].train_idx.view_of()
+        let va = folds[f].val_idx.view_of()
+        let x_tr = x.take_rows(tr)
+        let x_va = x.take_rows(va)
+        let y_tr: Vec<u64> = Vec.with_capacity<u64>(tr.len())
+        let y_va: Vec<u64> = Vec.with_capacity<u64>(va.len())
+        for i in 0u64..tr.len() { y_tr.push(y[tr[i]]) }
+        for i in 0u64..va.len() { y_va.push(y[va[i]]) }
+        let p = ClfPipeline.new()
+        if scale_features { p = p.scale() }
+        p.head = head
+        p.fit(x_tr, y_tr.view_of())
+        scores.push(p.score(x_va, y_va.view_of()))
+    }
+    scores
+}
+
+pub fn classification_report(y_true: [u64], y_pred: [u64]) -> str {
+    let nc = num_classes(y_true)
+    let cm = confusion_matrix(y_true, y_pred, nc)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("class | precision | recall   | f1       | support\n")
+    out.push_str("------+-----------+----------+----------+--------\n")
+    let sum_p: f64 = 0.0f64
+    let sum_r: f64 = 0.0f64
+    let sum_f: f64 = 0.0f64
+    for c in 0u64..nc {
+        let tp = cm[c * nc + c].to_f64()
+        let row_s: f64 = 0.0f64
+        let col_s: f64 = 0.0f64
+        for j in 0u64..nc {
+            row_s = row_s + cm[c * nc + j].to_f64()
+            col_s = col_s + cm[j * nc + c].to_f64()
+        }
+        let prec = if col_s > 0.0f64 { tp / col_s } else { 0.0f64 }
+        let rec = if row_s > 0.0f64 { tp / row_s } else { 0.0f64 }
+        let f1 = if (prec + rec) > 0.0f64 { 2.0f64 * prec * rec / (prec + rec) } else { 0.0f64 }
+        sum_p = sum_p + prec
+        sum_r = sum_r + rec
+        sum_f = sum_f + f1
+        out.push_str("  $c   | $prec | $rec | $f1 | ${row_s.to_u64()}\n")
+    }
+    let acc = accuracy_score(y_true, y_pred)
+    let ncf = if nc > 0u64 { nc.to_f64() } else { 1.0f64 }
+    out.push_str("------+-----------+----------+----------+--------\n")
+    out.push_str("macro | ${sum_p / ncf} | ${sum_r / ncf} | ${sum_f / ncf} | ${y_true.len()}\n")
+    out.push_str("accuracy = $acc\n")
+    out.to_str() catch { _ => "" }
+}

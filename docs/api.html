@@ -1,0 +1,68 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>API Cheat Sheet — blood_sklearn</title><link rel="stylesheet" href="style.css"></head><body><nav class="side"><a class="brand" href="index.html"><span class="dot"></span>blood_sklearn</a><input class="search" placeholder="Filter pages..." oninput="filterNav(this.value)"/><div class="nav-h">Guide</div><a class="link" href="index.html">Overview</a><a class="link" href="getting-started.html">Getting Started</a><a class="link active" href="api.html">API Cheat Sheet</a><a class="link" href="benchmarks.html">Benchmarks</a><a class="link" href="blood-book.html">Blood-Book &amp; viz</a><div class="nav-h">Tutorials (.bbook)</div><a class="link" href="tutorials/01_classification.html">01 · Classification</a><a class="link" href="tutorials/02_regression.html">02 · Regression</a><a class="link" href="tutorials/03_clustering_pca.html">03 · Clustering &amp; PCA</a><a class="link" href="tutorials/04_pipelines_cv.html">04 · Pipelines &amp; CV</a><a class="link" href="tutorials/05_gpu_backend.html">05 · GPU Backend</a><button class="foot-btn" onclick="toggleTheme()">Toggle Light / Dark</button></nav><main><h1>API Cheat Sheet</h1>
+<p>Compact overview of the flagship <code>sklearn</code> API (v0.2 ergonomics + v0.1 core).</p>
+<h2>Data &amp; Splits</h2>
+<ul>
+<li><code>make_classification_data(n, d, classes, seed) -&gt; ClassifData</code></li>
+<li><code>make_regression_data(n, d, noise, seed) -&gt; RegData</code></li>
+<li><code>make_moons_data(n, noise, seed) -&gt; ClassifData</code></li>
+<li><code>make_blobs_data(n, d, centers, seed) -&gt; ClassifData</code></li>
+<li><code>ClassifData.split(test_size, seed) -&gt; (ClassifData, ClassifData)</code></li>
+<li><code>RegData.split(test_size, seed) -&gt; (RegData, RegData)</code></li>
+<li><code>load_csv_classif(path, target_col, has_header) -&gt; ClassifData</code></li>
+<li><code>load_csv_reg(path, target_col, has_header) -&gt; RegData</code></li>
+<li><code>load_classif_bin(path)</code> / <code>load_reg_bin(path)</code></li>
+</ul>
+<h2>Preprocessing &amp; Feature Engineering</h2>
+<ul>
+<li><code>StandardScaler</code>, <code>MinMaxScaler</code>, <code>RobustScaler</code>, <code>MaxAbsScaler</code></li>
+<li><code>normalize_rows</code>, <code>binarize</code>, <code>LabelEncoder</code>, <code>OneHotEncoder</code>, <code>ordinal_encode</code></li>
+<li><code>PolynomialFeatures</code>, <code>SimpleImputer</code>, <code>VarianceThreshold</code>, <code>SelectKBest</code>, <code>KBinsDiscretizer</code>, <code>TfidfVectorizer</code></li>
+</ul>
+<h2>Pipelines &amp; Cross-Validation</h2>
+<ul>
+<li><code>ClfPipeline.new()</code> + <code>.impute()</code> <code>.impute_median()</code> <code>.scale()</code> <code>.minmax()</code> <code>.robust()</code> <code>.pca(k)</code> + <code>.logreg(c)</code> <code>.rf(n)</code> <code>.histgbt(n)</code> <code>.knn(k)</code> <code>.svc(c)</code> <code>.gnb()</code></li>
+<li><code>RegPipeline.new()</code> + <code>.impute()</code> <code>.scale()</code> <code>.minmax()</code> <code>.pca(k)</code> + <code>.linreg()</code> <code>.ridge(a)</code> <code>.lasso(a)</code> <code>.rf(n)</code> <code>.histgbt(n)</code></li>
+<li><code>cross_val_score_clf(head, scale_features, x, y, n_splits, seed)</code></li>
+<li><code>classification_report(y_true, y_pred) -&gt; str</code></li>
+</ul>
+<h2>Linear Models (<code>.default()</code>, <code>.with_*()</code>, <code>.fit()</code>, <code>.predict()</code>, <code>.score()</code>)</h2>
+<ul>
+<li><code>LinearRegression.default()</code></li>
+<li><code>Ridge.default().with_alpha(a).with_intercept(bool)</code> (fused zero-copy <code>dsyrk</code> / Woodbury dual)</li>
+<li><code>Lasso.default().with_alpha(a).with_max_iter(n)</code></li>
+<li><code>LogisticRegression.default().with_c(c).with_max_iter(n).with_tol(t)</code> (L-BFGS)</li>
+<li><code>RidgeCV</code>, <code>RidgeClassifier</code>, <code>ElasticNet</code>, <code>SGDClassifier</code>, <code>SGDRegressor</code>, <code>Perceptron_fit</code>, <code>PassiveAggressiveClassifier</code>, <code>HuberRegressor</code>, <code>BayesianRidge</code>, <code>OrthogonalMatchingPursuit</code></li>
+</ul>
+<h2>Trees &amp; Ensembles</h2>
+<ul>
+<li><code>DecisionTreeClassifier.default().with_max_depth(d).with_criterion(.Gini|.Entropy)</code></li>
+<li><code>DecisionTreeRegressor.default().with_max_depth(d)</code></li>
+<li><code>RandomForestClassifier.default().with_trees(n).with_max_depth(d).with_extra_trees(bool)</code></li>
+<li><code>RandomForestRegressor.default().with_trees(n).with_max_depth(d)</code></li>
+<li><code>HistGradientBoostingClassifier.default().with_max_iter(n).with_lr(lr).with_max_depth(d)</code></li>
+<li><code>HistGradientBoostingRegressor.default().with_max_iter(n).with_lr(lr).with_max_depth(d)</code></li>
+<li><code>GradientBoostingRegressor</code>, <code>GradientBoostingClassifier</code>, <code>AdaBoostClassifier</code>, <code>IsolationForest</code></li>
+</ul>
+<h2>Clustering, Mixtures, Decomposition &amp; Neighbors</h2>
+<ul>
+<li><code>KMeans.default(k).with_n_init(n).fit_predict(x)</code> (greedy <code>k-means++</code>)</li>
+<li><code>MiniBatchKMeans</code>, <code>dbscan_fit_predict</code>, <code>agglomerative_fit_predict</code>, <code>spectral_clustering</code></li>
+<li><code>GaussianMixture</code> (Full/Diag EM, BIC)</li>
+<li><code>PCA.default(k)</code> (fused zero-copy centering + <code>eigh_jacobi</code>)</li>
+<li><code>TruncatedSVD</code>, <code>NMF</code>, <code>FastICA</code>, <code>LinearDiscriminantAnalysis</code>, <code>QuadraticDiscriminantAnalysis</code>, <code>tsne_fit_transform</code></li>
+<li><code>KNeighborsClassifier.default().with_k(k).with_distance_weights(bool)</code>, <code>KNeighborsRegressor</code>, <code>KDTree</code>, <code>KernelDensity</code>, <code>LocalOutlierFactor</code></li>
+</ul>
+<h2>SVM, Kernel, Bayes, GP &amp; Neural Nets</h2>
+<ul>
+<li><code>SVC.default().with_c(c).with_kernel(.Rbf|.Linear|.Poly).with_gamma(g)</code></li>
+<li><code>SVR</code>, <code>LinearSVC</code>, <code>KernelRidge</code> (<code>cholesky_par</code>), <code>RBFSampler</code>, <code>Nystroem</code></li>
+<li><code>GaussianNB.default()</code>, <code>MultinomialNB</code>, <code>BernoulliNB</code>, <code>ComplementNB</code></li>
+<li><code>GaussianProcessRegressor</code>, <code>GaussianProcessClassifier</code></li>
+<li><code>MLPClassifier.default().with_hidden(h).with_epochs(e).with_lr(lr)</code>, <code>MLPRegressor</code></li>
+</ul>
+<h2>Metrics</h2>
+<ul>
+<li>Classification: <code>accuracy_score</code>, <code>f1_macro_score</code>, <code>precision_binary</code>, <code>recall_binary</code>, <code>f1_binary</code>, <code>roc_auc_score</code>, <code>log_loss_score</code>, <code>confusion_matrix</code>, <code>classification_report</code></li>
+<li>Regression: <code>mean_squared_error</code>, <code>root_mean_squared_error</code>, <code>mean_absolute_error</code>, <code>r2_score</code>, <code>explained_variance_score</code></li>
+<li>Clustering: <code>adjusted_rand_score</code>, <code>silhouette_score</code></li>
+</ul></main><script src="app.js"></script></body></html>

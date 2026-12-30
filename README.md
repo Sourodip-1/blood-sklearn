@@ -53,18 +53,10 @@ namespace my_ml_app
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     provide { std.tasks.PoolTasks } {
-        let (x, y) = sklearn.make_classification(500u64, 16u64, 10u64, 2u64, 2.0f64, 42u64)
-        let (x_tr, x_te, y_tr, y_te) = sklearn.train_test_split_cls(x, y.view_of(), 0.2f64, 42u64)
-
-        let sc = sklearn.StandardScaler.new()
-        let x_tr_s = sc.fit_transform(x_tr)
-        let x_te_s = sc.transform(x_te)
-
-        let lr = sklearn.LogisticRegression.new(1.0f64, 200u64, 1e-4f64)
-        lr.fit(x_tr_s, y_tr.view_of())
-        let preds = lr.predict(x_te_s)
-
-        let acc = sklearn.accuracy_score(y_te.view_of(), preds.view_of())
+        let (tr, te) = sklearn.make_classification_data(600u64, 16u64, 3u64, 42u64).split(0.25f64, 42u64)
+        let pipe = sklearn.ClfPipeline.new().scale().pca(8u64).logreg(1.0f64)
+        pipe.fit(tr.x, tr.y.view_of())
+        let acc = pipe.score(te.x, te.y.view_of())
         std.sys.Stdio.write_out("test accuracy = $acc\n")?
     }
 }
@@ -128,12 +120,22 @@ Pure Blood wins **14 / 15** CPU benchmarks decisively (up to **213×** on `Isola
   - `neural_net.blood` — `MLPClassifier`, `MLPRegressor` (`f32` AVX2/FMA + AdamW + packed `sgemm`)
   - `pipeline.blood` — `ScalerPcaLogReg`, `ImputeScalePolyRidge`, `cross_val_logreg`
   - `extras.blood` — `DummyClassifier`, `DummyRegressor`, `GradientBoostingClassifier`, `mean_shift_fit_predict`, `FactorAnalysis`, `isomap_fit_transform`, `BernoulliRBM`, `cosine_similarity`, `quantile_transform_uniform`, `average_predictions`
+  - `ergonomics.blood` — v0.2 Python-simple API: `ClassifData`/`RegData`, zero-dep CSV loaders (`load_csv_classif`/`load_csv_reg`), `.default()` + fluent `.with_*()` builders, `.score()`, `ClfPipeline`/`RegPipeline`, `cross_val_score_clf`, `classification_report`
   - `tests.blood` — Comprehensive unit test suites covering every module
+  - `ergonomics_tests.blood` — Tests for v0.2 ergonomic APIs and CSV loading
+- `notebooks/` — 5 runnable `Blood-Book` (`.bbook`) tutorials using `blood_sklearn` v0.2 + `blood_viz`
+- `docs/` — Minimal Markdown docs (readable on GitHub) + prebuilt static HTML website (`index.html`, ready for GitHub Pages `/docs`)
 - `cuda/` — Vendored zero-header CUDA Driver + NVRTC + cuBLAS shim (`allow_ffi: true`)
 - `gpu_sklearn/` — Optional GPU estimators (`gpu_kmeans_fit`, `gpu_mlp_train`, `gpu_ridge_fit`, `gpu_logreg_fit`, `gpu_kernel_ridge_fit`, `gpu_pca_fit`, `gpu_knn_predict`)
 - `examples/` — Real dataset verification (`breast_cancer`, `wine`, `digits`, `diabetes`) + 15-workload CPU benchmark suite
-- `scripts/` — `export_datasets.py` and `compare_sklearn.py`
+- `scripts/` — `export_datasets.py`, `compare_sklearn.py`, and `build_docs_site.py`
 - `assets/` — Benchmark visualizations
+
+## Documentation
+- Browse on GitHub: [docs/README.md](docs/README.md)
+- Static website (GitHub Pages source: `main` → `/docs`): [docs/index.html](docs/index.html)
+- Rebuild website after editing docs: `python3 scripts/build_docs_site.py`
+- Interactive tutorials: run with [`blood_book`](../blood_book/) (`./blood-book serve notebooks/01_classification.bbook`) and [`blood_viz`](../blood_viz/) inline SVG plots.
 
 ## Setup & Usage
 

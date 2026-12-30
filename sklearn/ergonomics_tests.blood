@@ -1,0 +1,56 @@
+namespace sklearn
+
+test "ergonomics: defaults, fluent builders, score, pipelines, csv, report" {
+    provide { std.tasks.PoolTasks } {
+        // ClassifData + split + fluent ClfPipeline + .score()
+        let (tr, te) = make_classification_data(240u64, 10u64, 2u64, 42u64).split(0.25f64, 42u64)
+        let pipe = ClfPipeline.new().scale().pca(6u64).logreg(1.0f64)
+        pipe.fit(tr.x, tr.y.view_of())
+        let acc = pipe.score(te.x, te.y.view_of())
+        assert acc >= 0.85f64
+        let rep = classification_report(te.y.view_of(), pipe.predict(te.x).view_of())
+        assert rep.contains("accuracy =")
+
+        // Fluent estimator defaults
+        let lr = LogisticRegression.default().with_c(2.0f64).with_max_iter(100u64)
+        lr.fit(tr.x, tr.y.view_of())
+        assert lr.score(te.x, te.y.view_of()) >= 0.85f64
+
+        let rf = RandomForestClassifier.default().with_trees(20u64).with_max_depth(8u64)
+        rf.fit(tr.x, tr.y.view_of())
+        assert rf.score(te.x, te.y.view_of()) >= 0.75f64
+
+        let km = KMeans.default(3u64).with_n_init(3u64)
+        let blobs = make_blobs_data(120u64, 4u64, 3u64, 7u64)
+        let cl = km.fit_predict(blobs.x)
+        assert adjusted_rand_score(blobs.y.view_of(), cl.view_of()) > 0.9f64
+
+        // RegData + RegPipeline
+        let (rtr, rte) = make_regression_data(200u64, 6u64, 0.5f64, 7u64).split(0.2f64, 7u64)
+        let rpipe = RegPipeline.new().scale().ridge(0.1f64)
+        rpipe.fit(rtr.x, rtr.y.view_of()) catch { _ => assert false }
+        assert rpipe.score(rte.x, rte.y.view_of()) > 0.98f64
+
+        // Generic cross_val_score_clf
+        let cvs = cross_val_score_clf(.LogReg { c_reg: 1.0f64, max_iter: 100u64 }, true, tr.x, tr.y.view_of(), 3u64, 42u64)
+        assert cvs.len() == 3u64
+        assert mean_f64(cvs.view_of()) >= 0.8f64
+    }
+}
+
+test "ergonomics: zero-dep csv loader with string labels and missing values" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbook_csv") catch { _ => { assert false; return } }
+        defer { tmp.close_quiet() }
+        let csv_path = tmp.join("iris_mini.csv") catch { _ => { assert false; return } }
+        let csv_text = "f1,f2,label\n1.0,2.0,cat\n1.1,2.1,cat\n5.0,6.0,dog\n,6.2,dog\n"
+        std.sys.write_text(csv_path, csv_text) catch { _ => { assert false; return } }
+        let data = load_csv_classif(csv_path, 2u64, true) catch { _ => { assert false; return } }
+        assert data.x.rows == 4u64
+        assert data.x.cols == 2u64
+        assert data.class_names.len() == 2u64
+        assert data.class_names[0u64] == "cat"
+        assert data.class_names[1u64] == "dog"
+        assert std.f64.is_nan(data.x.get(3u64, 0u64))
+    }
+}

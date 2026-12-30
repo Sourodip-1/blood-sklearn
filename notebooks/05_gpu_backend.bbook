@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "title": "05 — Optional CUDA GPU Backend",
+  "release": true,
+  "extra_fails": [],
+  "deps": [],
+  "cells": [
+    {
+      "id": "m1",
+      "kind": "markdown",
+      "source": "# 05 — Optional CUDA GPU Backend (`gpu_sklearn`)\n\n`blood_sklearn` keeps `sklearn/` 100% pure Blood (zero FFI). When you have an NVIDIA GPU, `gpu_sklearn/` uses runtime `dlopen` of NVRTC + cuBLAS (`blood_cuda`) with zero CUDA headers or `nvcc` required.\n\n## Run the GPU Benchmark Suite\n```bash\nBLOOD_CPU=native blood build gpu_sklearn.main --release -o ./blood_sklearn_gpu\nNVRTC=$(ls ~/.local/lib/python*/site-packages/nvidia/cuda_nvrtc/lib/libnvrtc.so.* | head -n 1)\nCUBLAS=$(ls ~/.local/lib/python*/site-packages/nvidia/cublas/lib/libcublas.so.* | head -n 1)\nBLOOD_NVRTC_PATH=\"$NVRTC\" BLOOD_CUBLAS_PATH=\"$CUBLAS\" ./blood_sklearn_gpu\n```\n\n## Available GPU Estimators\n- `gpu_mlp_train` — 10.70× faster than `scikit-learn` CPU on 32.8k×128→256→10 (GTX 1050 Ti)\n- `gpu_ridge_fit` — 4.74× faster on 100k×256\n- `gpu_logreg_fit` — 2.50× faster on 100k×256\n- `gpu_kmeans_fit` — 1.92× faster on 50k×64, K=32 (random init)\n- `gpu_kernel_ridge_fit` — 1.58× faster on 2048×64 (GPU RBF + `cholesky_par`)\n- `gpu_pca_fit` — 1.27× faster on 100k×128, K=16",
+      "exec_count": 0, "elapsed_ms": 0, "prefix_hash": "", "outputs": []
+    }
+  ]
+}

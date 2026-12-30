@@ -11,6 +11,8 @@
 # Blood build / cache artifacts
 .blood/
 .blood-cache/
+.blood-book/
+**/.blood-book/
 target/
 build/
 
