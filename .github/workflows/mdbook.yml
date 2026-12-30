@@ -39,9 +39,6 @@ jobs:
       - name: Setup GitHub Pages
         if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5
-        with:
-          enablement: true
-          token: ${{ secrets.PAGES_TOKEN }}
 
       - name: Build mdBook
         run: mdbook build
