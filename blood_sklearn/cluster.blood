@@ -1,4 +1,4 @@
-namespace sklearn
+namespace blood_sklearn
 
 // ============================================================================
 // KMeans (k-means++ init + parallel SIMD Lloyd's & multi-restart!)

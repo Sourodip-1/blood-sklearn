@@ -1,6 +1,6 @@
 # API Cheat Sheet
 
-Compact overview of the flagship `sklearn` API (v0.2 ergonomics + v0.1 core).
+Compact overview of the flagship `blood_sklearn` API (v0.2 ergonomics + v0.1 core).
 
 ## Data & Splits
 - `make_classification_data(n, d, classes, seed) -> ClassifData`

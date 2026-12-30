@@ -1,23 +1,23 @@
 # Getting Started
 
-`blood_sklearn` (`sklearn/` package) is pure Blood — zero C, zero OpenBLAS, zero OpenMP, zero FFI.
+`blood_sklearn` (`blood_sklearn/` package) is pure Blood — zero C, zero OpenBLAS, zero OpenMP, zero FFI.
 
 ## 1. Add to Your Project
 
 ```bash
 blood new my_ml_app && cd my_ml_app
-blood pkg add github:Sourodip-1/blood-sklearn@v0.1.0 --path sklearn
+blood pkg add github:Sourodip-1/blood-sklearn@v0.1.0 --path blood_sklearn
 ```
 
 Or add it directly in `package.blood`:
 
 ```blood
 Dep {
-    name: "sklearn"
+    name: "blood_sklearn"
     source: .Git {
-        url: "https://github.com/Sourodip-1/blood-sklearn.git"
+        url: "https://github.com/Sourodip-1/blood-blood_sklearn.git"
         tag: "v0.1.0"
-        path: "sklearn"
+        path: "blood_sklearn"
     }
 }
 ```
@@ -31,8 +31,8 @@ namespace my_ml_app
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     provide { std.tasks.PoolTasks } {
-        let (tr, te) = sklearn.make_classification_data(600u64, 16u64, 3u64, 42u64).split(0.25f64, 42u64)
-        let pipe = sklearn.ClfPipeline.new().scale().pca(8u64).logreg(1.0f64)
+        let (tr, te) = blood_sklearn.make_classification_data(600u64, 16u64, 3u64, 42u64).split(0.25f64, 42u64)
+        let pipe = blood_sklearn.ClfPipeline.new().scale().pca(8u64).logreg(1.0f64)
         pipe.fit(tr.x, tr.y.view_of())
         std.sys.Stdio.write_out("accuracy = ${pipe.score(te.x, te.y.view_of())}\n")?
     }
@@ -48,7 +48,7 @@ BLOOD_CPU=native blood run --release
 ## 3. Load Your Own CSV (Zero Dependencies)
 
 ```blood
-let data = sklearn.load_csv_classif("iris.csv", 4u64, true)?
+let data = blood_sklearn.load_csv_classif("iris.csv", 4u64, true)?
 let (tr, te) = data.split(0.2f64, 42u64)
 ```
 

@@ -1,4 +1,4 @@
-namespace sklearn
+namespace blood_sklearn
 
 // Core errors shared across blood_sklearn.
 pub struct SklearnError {

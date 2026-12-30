@@ -1,4 +1,4 @@
-namespace sklearn
+namespace blood_sklearn
 
 // Helper: center X and y columns for intercept handling
 priv fn center_xy(x: Matrix, y: [f64]) -> (Matrix, Vec<f64>, Vec<f64>, f64) {

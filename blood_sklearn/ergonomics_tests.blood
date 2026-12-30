@@ -1,4 +1,4 @@
-namespace sklearn
+namespace blood_sklearn
 
 test "ergonomics: defaults, fluent builders, score, pipelines, csv, report" {
     provide { std.tasks.PoolTasks } {

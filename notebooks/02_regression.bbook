@@ -5,8 +5,8 @@
   "extra_fails": [],
   "deps": [
     {
-      "name": "sklearn",
-      "path": "/home/souro/Documents/Codes/webdev/blood_sklearn/sklearn",
+      "name": "blood_sklearn",
+      "path": "/home/souro/Documents/Codes/webdev/blood_sklearn/blood_sklearn",
       "git_url": "",
       "git_tag": "",
       "git_path": "",
@@ -34,10 +34,10 @@
     {
       "id": "c1",
       "kind": "code",
-      "source": "let (tr, te) = sklearn.make_regression_data(500u64, 12u64, 1.5f64, 7u64).split(0.2f64, 7u64)\nlet ridge = sklearn.Ridge.default().with_alpha(0.5f64)\nridge.fit(tr.x, tr.y.view_of())?\nlet lasso = sklearn.Lasso.default().with_alpha(0.2f64)\nlasso.fit(tr.x, tr.y.view_of())\nstd.sys.Stdio.write_out(\"Ridge R2 = ${ridge.score(te.x, te.y.view_of())}\\n\")?\nstd.sys.Stdio.write_out(\"Lasso R2 = ${lasso.score(te.x, te.y.view_of())}\\n\")?",
-      "exec_count": 2,
+      "source": "let (tr, te) = blood_sklearn.make_regression_data(500u64, 12u64, 1.5f64, 7u64).split(0.2f64, 7u64)\nlet ridge = blood_sklearn.Ridge.default().with_alpha(0.5f64)\nridge.fit(tr.x, tr.y.view_of())?\nlet lasso = blood_sklearn.Lasso.default().with_alpha(0.2f64)\nlasso.fit(tr.x, tr.y.view_of())\nstd.sys.Stdio.write_out(\"Ridge R2 = ${ridge.score(te.x, te.y.view_of())}\\n\")?\nstd.sys.Stdio.write_out(\"Lasso R2 = ${lasso.score(te.x, te.y.view_of())}\\n\")?",
+      "exec_count": 3,
       "elapsed_ms": 0,
-      "prefix_hash": "25db999d3aa2ba7f",
+      "prefix_hash": "292b5729a4009489",
       "outputs": [
         {
           "kind": "stdout",
@@ -49,9 +49,9 @@
       "id": "c2",
       "kind": "code",
       "source": "let preds = ridge.predict(te.x)\nlet resid: Vec<f64> = Vec.with_capacity<f64>(preds.len())\nfor i in 0u64..preds.len() { resid.push(te.y[i] - preds[i]) }\nbook_svg(viz.histogram(\"Ridge Residual Distribution\", \"y - y_hat\", resid.view_of(), 12u64))?",
-      "exec_count": 2,
+      "exec_count": 3,
       "elapsed_ms": 0,
-      "prefix_hash": "1cadca69711752d0",
+      "prefix_hash": "28c33341bc01801c",
       "outputs": [
         {
           "kind": "svg",

@@ -3,10 +3,10 @@
 Compare `Ridge.default().with_alpha(...)` and `Lasso.default().with_alpha(...)` on synthetic regression data and visualize the residual distribution.
 
 ```blood
-let (tr, te) = sklearn.make_regression_data(500u64, 12u64, 1.5f64, 7u64).split(0.2f64, 7u64)
-let ridge = sklearn.Ridge.default().with_alpha(0.5f64)
+let (tr, te) = blood_sklearn.make_regression_data(500u64, 12u64, 1.5f64, 7u64).split(0.2f64, 7u64)
+let ridge = blood_sklearn.Ridge.default().with_alpha(0.5f64)
 ridge.fit(tr.x, tr.y.view_of())?
-let lasso = sklearn.Lasso.default().with_alpha(0.2f64)
+let lasso = blood_sklearn.Lasso.default().with_alpha(0.2f64)
 lasso.fit(tr.x, tr.y.view_of())
 std.sys.Stdio.write_out("Ridge R2 = ${ridge.score(te.x, te.y.view_of())}\n")?
 std.sys.Stdio.write_out("Lasso R2 = ${lasso.score(te.x, te.y.view_of())}\n")?

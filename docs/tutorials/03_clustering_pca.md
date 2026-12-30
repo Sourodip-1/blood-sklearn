@@ -3,10 +3,10 @@
 Cluster 4D Gaussian blobs with greedy `k-means++`, project to 2D with `PCA`, and scatter-plot the clusters directly in Blood.
 
 ```blood
-let blobs = sklearn.make_blobs_data(240u64, 4u64, 4u64, 19u64)
-let km = sklearn.KMeans.default(4u64).with_n_init(5u64)
+let blobs = blood_sklearn.make_blobs_data(240u64, 4u64, 4u64, 19u64)
+let km = blood_sklearn.KMeans.default(4u64).with_n_init(5u64)
 let cluster_ids = km.fit_predict(blobs.x)
-let ari = sklearn.adjusted_rand_score(blobs.y.view_of(), cluster_ids.view_of())
+let ari = blood_sklearn.adjusted_rand_score(blobs.y.view_of(), cluster_ids.view_of())
 std.sys.Stdio.write_out("KMeans iters=${km.n_iter} inertia=${km.inertia} ARI=$ari\n")?
 ```
 
@@ -15,7 +15,7 @@ KMeans iters=2 inertia=906.4298258802013 ARI=1.0
 ```
 
 ```blood
-let pca = sklearn.PCA.default(2u64)
+let pca = blood_sklearn.PCA.default(2u64)
 let z = pca.fit_transform(blobs.x, 42u64)
 let px: Vec<f64> = Vec.with_capacity<f64>(z.rows)
 let py: Vec<f64> = Vec.with_capacity<f64>(z.rows)

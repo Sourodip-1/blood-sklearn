@@ -5,8 +5,8 @@
   "extra_fails": [],
   "deps": [
     {
-      "name": "sklearn",
-      "path": "/home/souro/Documents/Codes/webdev/blood_sklearn/sklearn",
+      "name": "blood_sklearn",
+      "path": "/home/souro/Documents/Codes/webdev/blood_sklearn/blood_sklearn",
       "git_url": "",
       "git_tag": "",
       "git_path": "",
@@ -34,10 +34,10 @@
     {
       "id": "c1",
       "kind": "code",
-      "source": "let blobs = sklearn.make_blobs_data(240u64, 4u64, 4u64, 19u64)\nlet km = sklearn.KMeans.default(4u64).with_n_init(5u64)\nlet cluster_ids = km.fit_predict(blobs.x)\nlet ari = sklearn.adjusted_rand_score(blobs.y.view_of(), cluster_ids.view_of())\nstd.sys.Stdio.write_out(\"KMeans iters=${km.n_iter} inertia=${km.inertia} ARI=$ari\\n\")?",
-      "exec_count": 1,
+      "source": "let blobs = blood_sklearn.make_blobs_data(240u64, 4u64, 4u64, 19u64)\nlet km = blood_sklearn.KMeans.default(4u64).with_n_init(5u64)\nlet cluster_ids = km.fit_predict(blobs.x)\nlet ari = blood_sklearn.adjusted_rand_score(blobs.y.view_of(), cluster_ids.view_of())\nstd.sys.Stdio.write_out(\"KMeans iters=${km.n_iter} inertia=${km.inertia} ARI=$ari\\n\")?",
+      "exec_count": 2,
       "elapsed_ms": 0,
-      "prefix_hash": "73b6e80219bb1235",
+      "prefix_hash": "25fe040ca3f4a5f1",
       "outputs": [
         {
           "kind": "stdout",
@@ -48,10 +48,10 @@
     {
       "id": "c2",
       "kind": "code",
-      "source": "let pca = sklearn.PCA.default(2u64)\nlet z = pca.fit_transform(blobs.x, 42u64)\nlet px: Vec<f64> = Vec.with_capacity<f64>(z.rows)\nlet py: Vec<f64> = Vec.with_capacity<f64>(z.rows)\nfor r in 0u64..z.rows { px.push(z.get(r, 0u64)); py.push(z.get(r, 1u64)) }\nbook_svg(viz.scatter_plot(\"KMeans Clusters Projected via PCA(2)\", \"PC1\", \"PC2\", px.view_of(), py.view_of(), cluster_ids.view_of()))?",
-      "exec_count": 1,
+      "source": "let pca = blood_sklearn.PCA.default(2u64)\nlet z = pca.fit_transform(blobs.x, 42u64)\nlet px: Vec<f64> = Vec.with_capacity<f64>(z.rows)\nlet py: Vec<f64> = Vec.with_capacity<f64>(z.rows)\nfor r in 0u64..z.rows { px.push(z.get(r, 0u64)); py.push(z.get(r, 1u64)) }\nbook_svg(viz.scatter_plot(\"KMeans Clusters Projected via PCA(2)\", \"PC1\", \"PC2\", px.view_of(), py.view_of(), cluster_ids.view_of()))?",
+      "exec_count": 2,
       "elapsed_ms": 0,
-      "prefix_hash": "1c65a708ad657a4d",
+      "prefix_hash": "6b23bd4843a9c741",
       "outputs": [
         {
           "kind": "svg",

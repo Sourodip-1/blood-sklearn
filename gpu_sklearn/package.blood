@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "gpu_sklearn.main"
     deps: [
-        Dep { name: "sklearn" }
+        Dep { name: "blood_sklearn" }
         Dep { name: "cuda", allow_ffi: true }
     ]
 }

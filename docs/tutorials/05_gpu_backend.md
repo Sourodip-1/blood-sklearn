@@ -1,6 +1,6 @@
 # 05 — Optional CUDA GPU Backend (`gpu_sklearn`)
 
-`blood_sklearn` keeps `sklearn/` 100% pure Blood (zero FFI). When you have an NVIDIA GPU, `gpu_sklearn/` uses runtime `dlopen` of NVRTC + cuBLAS (`blood_cuda`) with zero CUDA headers or `nvcc` required.
+`blood_sklearn` keeps `blood_sklearn/` 100% pure Blood (zero FFI). When you have an NVIDIA GPU, `gpu_sklearn/` uses runtime `dlopen` of NVRTC + cuBLAS (`blood_cuda`) with zero CUDA headers or `nvcc` required.
 
 ## Run the GPU Benchmark Suite
 ```bash

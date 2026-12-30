@@ -1,4 +1,4 @@
-namespace sklearn
+namespace blood_sklearn
 
 // Helper: insert (dist2, label_or_idx) into fixed-size max-heap (sorted descending at slot 0 = worst)
 priv fn topk_insert(mut best_d: [f64], mut best_i: [u64], k: u64, d2: f64, idx: u64) {

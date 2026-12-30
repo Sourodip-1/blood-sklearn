@@ -1,4 +1,4 @@
-namespace sklearn
+namespace blood_sklearn
 
 // ============================================================================
 // MLPClassifier (2-layer ReLU MLP in pure Blood f32 AVX2/FMA SIMD + AdamW!)

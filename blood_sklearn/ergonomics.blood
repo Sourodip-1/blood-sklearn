@@ -1,4 +1,4 @@
-namespace sklearn
+namespace blood_sklearn
 
 // ============================================================================
 // blood_sklearn v0.2 Ergonomic Layer (zero external deps, zero breaking changes)

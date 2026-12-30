@@ -3,12 +3,12 @@
 Train a `StandardScaler -> PCA -> LogisticRegression` pipeline in **6 lines** using `blood_sklearn` v0.2 and render the confusion matrix purely in Blood with `blood_viz`.
 
 ```blood
-let (tr, te) = sklearn.make_classification_data(600u64, 16u64, 3u64, 42u64).split(0.25f64, 42u64)
-let pipe = sklearn.ClfPipeline.new().scale().pca(8u64).logreg(1.0f64)
+let (tr, te) = blood_sklearn.make_classification_data(600u64, 16u64, 3u64, 42u64).split(0.25f64, 42u64)
+let pipe = blood_sklearn.ClfPipeline.new().scale().pca(8u64).logreg(1.0f64)
 pipe.fit(tr.x, tr.y.view_of())
 let preds = pipe.predict(te.x)
 let acc = pipe.score(te.x, te.y.view_of())
-std.sys.Stdio.write_out(sklearn.classification_report(te.y.view_of(), preds.view_of()))?
+std.sys.Stdio.write_out(blood_sklearn.classification_report(te.y.view_of(), preds.view_of()))?
 std.sys.Stdio.write_out("score() = $acc\n")?
 ```
 
@@ -25,7 +25,7 @@ score() = 1.0
 ```
 
 ```blood
-let cm = sklearn.confusion_matrix(te.y.view_of(), preds.view_of(), 3u64)
+let cm = blood_sklearn.confusion_matrix(te.y.view_of(), preds.view_of(), 3u64)
 book_svg(viz.confusion_matrix_svg("Confusion Matrix (3-Class)", cm.view_of(), 3u64))?
 ```
 

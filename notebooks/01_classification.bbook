@@ -5,8 +5,8 @@
   "extra_fails": [],
   "deps": [
     {
-      "name": "sklearn",
-      "path": "/home/souro/Documents/Codes/webdev/blood_sklearn/sklearn",
+      "name": "blood_sklearn",
+      "path": "/home/souro/Documents/Codes/webdev/blood_sklearn/blood_sklearn",
       "git_url": "",
       "git_tag": "",
       "git_path": "",
@@ -34,10 +34,10 @@
     {
       "id": "c1",
       "kind": "code",
-      "source": "let (tr, te) = sklearn.make_classification_data(600u64, 16u64, 3u64, 42u64).split(0.25f64, 42u64)\nlet pipe = sklearn.ClfPipeline.new().scale().pca(8u64).logreg(1.0f64)\npipe.fit(tr.x, tr.y.view_of())\nlet preds = pipe.predict(te.x)\nlet acc = pipe.score(te.x, te.y.view_of())\nstd.sys.Stdio.write_out(sklearn.classification_report(te.y.view_of(), preds.view_of()))?\nstd.sys.Stdio.write_out(\"score() = $acc\\n\")?",
-      "exec_count": 2,
+      "source": "let (tr, te) = blood_sklearn.make_classification_data(600u64, 16u64, 3u64, 42u64).split(0.25f64, 42u64)\nlet pipe = blood_sklearn.ClfPipeline.new().scale().pca(8u64).logreg(1.0f64)\npipe.fit(tr.x, tr.y.view_of())\nlet preds = pipe.predict(te.x)\nlet acc = pipe.score(te.x, te.y.view_of())\nstd.sys.Stdio.write_out(blood_sklearn.classification_report(te.y.view_of(), preds.view_of()))?\nstd.sys.Stdio.write_out(\"score() = $acc\\n\")?",
+      "exec_count": 4,
       "elapsed_ms": 1,
-      "prefix_hash": "ef86b411b3229ab8",
+      "prefix_hash": "fa23e265ce16ef02",
       "outputs": [
         {
           "kind": "stdout",
@@ -46,12 +46,12 @@
       ]
     },
     {
-      "id": "c2",
+      "id": "c1798652560610281",
       "kind": "code",
-      "source": "let cm = sklearn.confusion_matrix(te.y.view_of(), preds.view_of(), 3u64)\nbook_svg(viz.confusion_matrix_svg(\"Confusion Matrix (3-Class)\", cm.view_of(), 3u64))?",
+      "source": "let cm = blood_sklearn.confusion_matrix(te.y.view_of(), preds.view_of(), 3u64)\nbook_svg(viz.confusion_matrix_svg(\"Confusion Matrix (3-Class)\", cm.view_of(), 3u64))?",
       "exec_count": 2,
       "elapsed_ms": 0,
-      "prefix_hash": "157618a2768fcfe7",
+      "prefix_hash": "85e736d2509202e6",
       "outputs": [
         {
           "kind": "svg",

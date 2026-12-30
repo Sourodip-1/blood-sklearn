@@ -269,7 +269,7 @@ pub fn load_sk_kernels(m: cuda.GpuModule) -> SkGpuKernels needs { cuda.CudaFfi }
     }
 }
 
-priv fn pack_f32_rowmajor(mat: sklearn.Matrix) -> Vec<f32> {
+priv fn pack_f32_rowmajor(mat: blood_sklearn.Matrix) -> Vec<f32> {
     let n = mat.rows * mat.cols
     let out: Vec<f32> = Vec.with_capacity<f32>(n)
     for i in 0u64..n { out.push(mat.data[i].to_f32()) }
@@ -491,7 +491,7 @@ pub fn gpu_mlp_train(
 pub fn gpu_ridge_fit(
     ctx: cuda.GpuContext, blas: cuda.BlasHandle,
     x_host: [f32], y_host: [f32], n: u64, d: u64, alpha: f64,
-) -> Vec<f64> needs { cuda.CudaFfi } fails { cuda.CudaError, sklearn.SklearnError } {
+) -> Vec<f64> needs { cuda.CudaFfi } fails { cuda.CudaError, blood_sklearn.SklearnError } {
     let dx = cuda.GpuBuf.from_slice(ctx, x_host)?; defer dx.free()
     let dy = cuda.GpuBuf.from_slice(ctx, y_host)?; defer dy.free()
     let dg = cuda.GpuBuf.zeros(ctx, d * d)?; defer dg.free()
@@ -508,8 +508,8 @@ pub fn gpu_ridge_fit(
     for i in 0u64..d { g_f64[i * d + i] = g_f64[i * d + i] + alpha }
     let rhs_f64: Vec<f64> = Vec.with_capacity<f64>(d)
     for i in 0u64..d { rhs_f64.push(rhs_f32[i].to_f64()) }
-    let l = sklearn.cholesky_jitter(g_f64.view_of(), d)?
-    sklearn.cholesky_solve(l.view_of(), d, rhs_f64.view_of())
+    let l = blood_sklearn.cholesky_jitter(g_f64.view_of(), d)?
+    blood_sklearn.cholesky_solve(l.view_of(), d, rhs_f64.view_of())
 }
 
 // ============================================================================
@@ -518,7 +518,7 @@ pub fn gpu_ridge_fit(
 pub fn gpu_kernel_ridge_fit(
     ctx: cuda.GpuContext, blas: cuda.BlasHandle, kern: SkGpuKernels,
     x_host: [f32], y_host: [f64], n: u64, d: u64, gamma: f32, alpha: f64,
-) -> Vec<f64> needs { cuda.CudaFfi, std.tasks.Tasks } fails { cuda.CudaError, sklearn.SklearnError } {
+) -> Vec<f64> needs { cuda.CudaFfi, std.tasks.Tasks } fails { cuda.CudaError, blood_sklearn.SklearnError } {
     let dx = cuda.GpuBuf.from_slice(ctx, x_host)?; defer dx.free()
     let dxn2 = cuda.GpuBuf.zeros(ctx, n)?; defer dxn2.free()
     let dg = cuda.GpuBuf.zeros(ctx, n * n)?; defer dg.free()
@@ -535,8 +535,8 @@ pub fn gpu_kernel_ridge_fit(
     let k_f64: Vec<f64> = Vec.with_capacity<f64>(n * n)
     for i in 0u64..(n * n) { k_f64.push(k_f32[i].to_f64()) }
     for i in 0u64..n { k_f64[i * n + i] = k_f64[i * n + i] + alpha }
-    let l = sklearn.cholesky_par(k_f64.view_of(), n)?
-    sklearn.cholesky_solve(l.view_of(), n, y_host)
+    let l = blood_sklearn.cholesky_par(k_f64.view_of(), n)?
+    blood_sklearn.cholesky_solve(l.view_of(), n, y_host)
 }
 
 // ============================================================================
@@ -545,7 +545,7 @@ pub fn gpu_kernel_ridge_fit(
 pub fn gpu_pca_fit(
     ctx: cuda.GpuContext, blas: cuda.BlasHandle,
     x_host: [f32], n: u64, d: u64, k: u64,
-) -> (Vec<f64>, sklearn.Matrix) needs { cuda.CudaFfi } fails { cuda.CudaError } {
+) -> (Vec<f64>, blood_sklearn.Matrix) needs { cuda.CudaFfi } fails { cuda.CudaError } {
     let dx = cuda.GpuBuf.from_slice(ctx, x_host)?; defer dx.free()
     let dg = cuda.GpuBuf.zeros(ctx, d * d)?; defer dg.free()
     cuda.sgemm(blas, true, false, d.to_i32(), d.to_i32(), n.to_i32(), 1.0f32, dx.ptr(), d.to_i32(), dx.ptr(), d.to_i32(), 0.0f32, dg.ptr(), d.to_i32())?
@@ -554,9 +554,9 @@ pub fn gpu_pca_fit(
     let g_f64: Vec<f64> = Vec.with_capacity<f64>(d * d)
     let inv = 1.0f64 / std.f64.max((n - 1u64).to_f64(), 1.0f64)
     for i in 0u64..(d * d) { g_f64.push(g_f32[i].to_f64() * inv) }
-    let (evals, evecs) = sklearn.eigh_jacobi(g_f64.view_of(), d, 80u64)
+    let (evals, evecs) = blood_sklearn.eigh_jacobi(g_f64.view_of(), d, 80u64)
     let ev: Vec<f64> = Vec.with_capacity<f64>(k)
-    let comps = sklearn.Matrix.zeros(k, d)
+    let comps = blood_sklearn.Matrix.zeros(k, d)
     for j in 0u64..k {
         ev.push(evals[j])
         for c in 0u64..d { comps.data[j * d + c] = evecs.data[c * d + j] }
@@ -648,7 +648,7 @@ pub fn gpu_logreg_fit(
 // ============================================================================
 // GPU Benchmark & Verification Entry Point
 // ============================================================================
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, cuda.CudaError, sklearn.SklearnError } {
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, cuda.CudaError, blood_sklearn.SklearnError } {
     provide { std.tasks.PoolTasks } {
     provide { cuda.CudaFfi } {
         let ctx = cuda.GpuContext.open(0i32)?
@@ -676,7 +676,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, cuda.CudaError, s
         let t0 = std.perf.now_ns()
         let (_c, _l, inertia) = gpu_kmeans_fit(ctx, blas, kern, x_km.view_of(), n_km, d_km, k_km, 25u64, 42u64)?
         let t1 = std.perf.now_ns()
-        std.sys.Stdio.write_out("BENCH gpu_kmeans N=$n_km D=$d_km K=$k_km iters=25 ms=${sklearn.ms_since(t0, t1)} inertia=$inertia\n")?
+        std.sys.Stdio.write_out("BENCH gpu_kmeans N=$n_km D=$d_km K=$k_km iters=25 ms=${blood_sklearn.ms_since(t0, t1)} inertia=$inertia\n")?
 
         // 2. GPU MLPClassifier: N=32768, D=128, H=256, C=10, batch=256, epochs=15
         let n_mlp: u64 = 32_768u64
@@ -716,7 +716,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, cuda.CudaError, s
             if best_k == y_mlp[r].to_u64() { ok = ok + 1u64 }
         }
         let acc = ok.to_f64() / 1000.0f64
-        std.sys.Stdio.write_out("BENCH gpu_mlp N=$n_mlp D=$d_mlp H=$h_mlp C=$c_mlp epochs=15 ms=${sklearn.ms_since(t2, t3)} loss=$loss acc=$acc\n")?
+        std.sys.Stdio.write_out("BENCH gpu_mlp N=$n_mlp D=$d_mlp H=$h_mlp C=$c_mlp epochs=15 ms=${blood_sklearn.ms_since(t2, t3)} loss=$loss acc=$acc\n")?
 
         // 3. GPU Ridge: N=100000, D=256
         let n_r: u64 = 100_000u64
@@ -745,7 +745,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, cuda.CudaError, s
             let e = std.f64.abs(w_hat[j] - w_true[j].to_f64())
             if e > max_err { max_err = e }
         }
-        std.sys.Stdio.write_out("BENCH gpu_ridge N=$n_r D=$d_r ms=${sklearn.ms_since(t4, t5)} max_w_err=$max_err\n")?
+        std.sys.Stdio.write_out("BENCH gpu_ridge N=$n_r D=$d_r ms=${blood_sklearn.ms_since(t4, t5)} max_w_err=$max_err\n")?
 
         // 4. GPU LogisticRegression: N=100000, D=256, 80 steps AdamW (converges to >99.6% acc!)
         let _ = gpu_logreg_fit(ctx, blas, kern, x_r.view_of(), y_bin.view_of(), 2000u64, d_r, 1.0f32, 5u64, 0.08f32)?
@@ -759,7 +759,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, cuda.CudaError, s
             let p = if s >= 0.0f32 { 1.0f32 } else { 0.0f32 }
             if p == y_bin[r] { lr_ok = lr_ok + 1u64 }
         }
-        std.sys.Stdio.write_out("BENCH gpu_logreg N=$n_r D=$d_r steps=80 ms=${sklearn.ms_since(t4b, t5b)} acc=${lr_ok.to_f64() / 2000.0f64}\n")?
+        std.sys.Stdio.write_out("BENCH gpu_logreg N=$n_r D=$d_r steps=80 ms=${blood_sklearn.ms_since(t4b, t5b)} acc=${lr_ok.to_f64() / 2000.0f64}\n")?
 
         // 5. GPU KernelRidge: N=2048, D=64
         let n_kr: u64 = 2048u64
@@ -779,7 +779,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, cuda.CudaError, s
         let t6 = std.perf.now_ns()
         let kr_coef = gpu_kernel_ridge_fit(ctx, blas, kern, x_kr.view_of(), y_kr.view_of(), n_kr, d_kr, 0.05f32, 0.1f64)?
         let t7 = std.perf.now_ns()
-        std.sys.Stdio.write_out("BENCH gpu_kernel_ridge N=$n_kr D=$d_kr ms=${sklearn.ms_since(t6, t7)} chk=${sklearn.checksum_f64(kr_coef.view_of())}\n")?
+        std.sys.Stdio.write_out("BENCH gpu_kernel_ridge N=$n_kr D=$d_kr ms=${blood_sklearn.ms_since(t6, t7)} chk=${blood_sklearn.checksum_f64(kr_coef.view_of())}\n")?
 
         // 6. GPU PCA: N=100000, D=128, K=16
         let n_p: u64 = 100_000u64
@@ -788,7 +788,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, cuda.CudaError, s
         let t8 = std.perf.now_ns()
         let (ev, _comps) = gpu_pca_fit(ctx, blas, x_r.view_of()[0u64..(n_p * d_p)], n_p, d_p, k_p)?
         let t9 = std.perf.now_ns()
-        std.sys.Stdio.write_out("BENCH gpu_pca N=$n_p D=$d_p K=$k_p ms=${sklearn.ms_since(t8, t9)} ev0=${ev[0u64]}\n")?
+        std.sys.Stdio.write_out("BENCH gpu_pca N=$n_p D=$d_p K=$k_p ms=${blood_sklearn.ms_since(t8, t9)} ev0=${ev[0u64]}\n")?
     }
     }
 }

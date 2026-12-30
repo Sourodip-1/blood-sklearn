@@ -1,4 +1,4 @@
-namespace sklearn
+namespace blood_sklearn
 
 // ============================================================================
 // Flat-arena DecisionTreeNode (cache-friendly, zero per-node heap alloc)

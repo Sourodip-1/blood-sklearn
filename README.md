@@ -6,13 +6,13 @@ It implements **~70+ flagship estimators, transformers, decompositions, metrics,
 
 > **Scope note:** `scikit-learn` spans hundreds of estimators across decades of Cython/C/Python development. `blood_sklearn` focuses on the flagship algorithms across all major modules rather than every specialized option or estimator.
 
-## Install (`sklearn` — Pure Blood CPU Library)
+## Install (`blood_sklearn` — Pure Blood CPU Library)
 
-Add `sklearn` to any Blood project directly from GitHub — no C compiler, no OpenBLAS, no OpenMP, no `--allow-ffi`, and no extra host capabilities required:
+Add `blood_sklearn` to any Blood project directly from GitHub — no C compiler, no OpenBLAS, no OpenMP, no `--allow-ffi`, and no extra host capabilities required:
 
 ```bash
 # Inside your Blood project (or start one with: blood new my_ml_app && cd my_ml_app)
-blood pkg add github:Sourodip-1/blood-sklearn@v0.1.0 --path sklearn
+blood pkg add github:Sourodip-1/blood-sklearn@v0.1.0 --path blood_sklearn
 ```
 
 Or declare it manually in your `package.blood` (then run `blood pkg lock`):
@@ -23,11 +23,11 @@ Package {
     entry: "my_ml_app.main"
     deps: [
         Dep {
-            name: "sklearn"
+            name: "blood_sklearn"
             source: .Git {
-                url: "https://github.com/Sourodip-1/blood-sklearn.git"
+                url: "https://github.com/Sourodip-1/blood-blood_sklearn.git"
                 tag: "v0.1.0"
-                path: "sklearn"
+                path: "blood_sklearn"
             }
         }
     ]
@@ -36,11 +36,11 @@ Package {
 
 **Other ways to add it:**
 - **Pin to a commit SHA** (immutable): replace `@v0.1.0` with `@<40-char-sha>` (or `rev: "<40-char-sha>"` in `package.blood`).
-- **Use a local checkout** inside a workspace: `blood pkg add ../blood-sklearn/sklearn`.
-- **Inspect the API after installing:** run `blood map 'sklearn.*'` or `blood show sklearn`.
+- **Use a local checkout** inside a workspace: `blood pkg add ../blood-sklearn/blood_sklearn`.
+- **Inspect the API after installing:** run `blood map 'blood_sklearn.*'` or `blood show blood_sklearn`.
 - **Build for full AVX2/FMA speed:** set `BLOOD_CPU=native` when building or running release binaries (`BLOOD_CPU=native blood build --release` / `BLOOD_CPU=native blood run --release`).
 
-> **Why no `--caps` or `--allow-ffi`?** `sklearn/` has no `main()`, no `provide { ... }`, and zero FFI. Estimators only take caller-passed `std.tasks.Tasks` (and the two binary loaders take caller-passed `std.sys.Fs`), so you simply wrap your app's calls in `provide { std.tasks.PoolTasks } { ... }`.
+> **Why no `--caps` or `--allow-ffi`?** `blood_sklearn/` has no `main()`, no `provide { ... }`, and zero FFI. Estimators only take caller-passed `std.tasks.Tasks` (and the two binary loaders take caller-passed `std.sys.Fs`), so you simply wrap your app's calls in `provide { std.tasks.PoolTasks } { ... }`.
 >
 > **Note on `gpu_sklearn/`:** The optional CUDA backend is currently clone-and-build from this workspace (see [Setup & Usage](#setup--usage) below), not yet installable via `blood pkg add`, because `gpu_sklearn/gpu_ml.blood` includes a `main()` that provides `PoolTasks` and `CudaFfi`.
 
@@ -53,8 +53,8 @@ namespace my_ml_app
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     provide { std.tasks.PoolTasks } {
-        let (tr, te) = sklearn.make_classification_data(600u64, 16u64, 3u64, 42u64).split(0.25f64, 42u64)
-        let pipe = sklearn.ClfPipeline.new().scale().pca(8u64).logreg(1.0f64)
+        let (tr, te) = blood_sklearn.make_classification_data(600u64, 16u64, 3u64, 42u64).split(0.25f64, 42u64)
+        let pipe = blood_sklearn.ClfPipeline.new().scale().pca(8u64).logreg(1.0f64)
         pipe.fit(tr.x, tr.y.view_of())
         let acc = pipe.score(te.x, te.y.view_of())
         std.sys.Stdio.write_out("test accuracy = $acc\n")?
@@ -70,15 +70,15 @@ BLOOD_CPU=native blood run --release
 
 ### Troubleshooting
 - **`needs std.tasks.Tasks` / missing handler:** wrap your training/prediction calls inside `provide { std.tasks.PoolTasks } { ... }` (note `main` itself should not list `std.tasks.Tasks` in `needs`).
-- **`package.blood` not found when adding:** include `--path sklearn` (because `sklearn/` is a workspace member subdirectory rather than the repo root).
-- **Update or remove:** `blood pkg update sklearn` / `blood pkg remove sklearn`.
+- **`package.blood` not found when adding:** include `--path blood_sklearn` (because `blood_sklearn/` is a workspace member subdirectory rather than the repo root).
+- **Update or remove:** `blood pkg update blood_sklearn` / `blood pkg remove blood_sklearn`.
 
 ## How It Uses Blood
 
 - **Pure-Blood Parallel BLAS (`sklearn/blas_par.blood`):** L2-blocked `4×12`/`4×8` `f64x4` `dsyrk`, single-pass zero-copy fused centering (`X^T X - n μ μ^T`) for `Ridge` and `PCA`, cache-packed `6×16` `f32x8` `sgemm`, and a vectorized `4×8` `f32x8` remainder tile — **zero C, zero OpenBLAS, zero OpenMP**.
 - **Explicit SIMD & Memory Layout (`std.simd`):** AVX2/FMA `f64x4`/`f32x8` kernels, zero-alloc training hot loops, and flat `Vec<TreeNode>` arenas for trees and ensembles.
 - **Scoped Multi-Core Parallelism (`std.tasks.PoolTasks`):** Dynamic work-stealing (`par_map_dynamic`) across variable-depth trees, parallel Cholesky, feature-parallel HistGBT histograms, and parallel SIMD KNN / K-Means.
-- **Typed Effects & Clean Capabilities:** `sklearn/` is **zero-FFI pure Blood**; only the optional `gpu_sklearn/` package enables `allow_ffi: true` via `cuda/` (`csrc/blood_cuda_shim.c`, runtime `dlopen` of NVRTC + cuBLAS with zero CUDA headers or `nvcc` required).
+- **Typed Effects & Clean Capabilities:** `blood_sklearn/` is **zero-FFI pure Blood**; only the optional `gpu_sklearn/` package enables `allow_ffi: true` via `cuda/` (`csrc/blood_cuda_shim.c`, runtime `dlopen` of NVRTC + cuBLAS with zero CUDA headers or `nvcc` required).
 - **Built-in Testing (`blood test`):** Multi-module unit test suites verifying scalers, linear models, trees, ensembles, clustering, SVMs, neural nets, decompositions, and pipelines.
 
 ## Benchmarks vs `scikit-learn 1.9.1`
@@ -102,7 +102,7 @@ Pure Blood wins **14 / 15** CPU benchmarks decisively (up to **213×** on `Isola
 *Caveat: `gpu_kmeans` uses random init (`25` iters) rather than greedy `k-means++`, so its local-minimum inertia (`2.40M`) differs from `sklearn`'s (`1.80M`) even though runtime is `1.92×` faster (`45.7 ms` vs `87.8 ms`).*
 
 ## Repository Layout
-- `sklearn/` — **Pure Blood package** (zero C dependencies, zero FFI)
+- `blood_sklearn/` — **Pure Blood package** (zero C dependencies, zero FFI)
   - `blas_par.blood` — Parallel L2-blocked `dsyrk`, fused zero-copy centering (`Ridge`/`PCA`), cache-packed `6×16` `f32x8` `sgemm`, `4×8` remainder tile
   - `core.blood` — `Matrix` (`f64`), `MatrixF32`, AVX2/FMA `f64x4`/`f32x8` GEMM, pairwise distances, `cholesky`, `cholesky_par`, `solve_linear`, `qr_thin`, `eigh_jacobi`, `svd_randomized`, `svd_truncated`, iterative quicksort
   - `preprocessing.blood` — `StandardScaler`, `MinMaxScaler`, `RobustScaler`, `MaxAbsScaler`, `normalize_rows`, `binarize`, `LabelEncoder`, `OneHotEncoder`, `one_hot_encode_u64`, `ordinal_encode`, `PolynomialFeatures`, `SimpleImputer`, `VarianceThreshold`, `SelectKBest`, `KBinsDiscretizer`, `TfidfVectorizer`
@@ -144,7 +144,7 @@ Requires [Blood](https://blood-lang.org/) (`0.0.28+` tested). Python 3 with `sci
 
 ```bash
 # 1. Run pure-Blood unit tests (no Python or GPU needed)
-blood test sklearn
+blood test blood_sklearn
 
 # 2. Export shared binary datasets from scikit-learn (written to scripts/data/)
 python3 scripts/export_datasets.py

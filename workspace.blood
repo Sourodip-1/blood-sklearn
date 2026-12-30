@@ -1,3 +1,3 @@
 Workspace {
-    members: ["sklearn", "cuda", "gpu_sklearn", "examples"]
+    members: ["blood_sklearn", "cuda", "gpu_sklearn", "examples"]
 }

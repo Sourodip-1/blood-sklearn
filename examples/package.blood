@@ -2,6 +2,6 @@ Package {
     name: "examples"
     entry: "examples.main"
     deps: [
-        Dep { name: "sklearn" }
+        Dep { name: "blood_sklearn" }
     ]
 }

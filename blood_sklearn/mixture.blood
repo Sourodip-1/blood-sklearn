@@ -1,4 +1,4 @@
-namespace sklearn
+namespace blood_sklearn
 
 // ============================================================================
 // GaussianMixture (Full & Diagonal Covariance EM with k-means++ init!)

@@ -3,11 +3,11 @@
 Benchmark 4 models with 5-fold stratified cross-validation using `cross_val_score_clf` and plot mean accuracies as a bar chart.
 
 ```blood
-let data = sklearn.make_classification_data(360u64, 12u64, 3u64, 99u64)
-let s_lr = sklearn.mean_f64(sklearn.cross_val_score_clf(.LogReg { c_reg: 1.0f64, max_iter: 150u64 }, true, data.x, data.y.view_of(), 5u64, 42u64).view_of())
-let s_rf = sklearn.mean_f64(sklearn.cross_val_score_clf(.RF { n_estimators: 40u64, max_depth: 10u64, seed: 42u64 }, false, data.x, data.y.view_of(), 5u64, 42u64).view_of())
-let s_hgb = sklearn.mean_f64(sklearn.cross_val_score_clf(.HistGBT { max_iter: 40u64, lr: 0.1f64, max_depth: 5u64 }, false, data.x, data.y.view_of(), 5u64, 42u64).view_of())
-let s_gnb = sklearn.mean_f64(sklearn.cross_val_score_clf(.GNB, false, data.x, data.y.view_of(), 5u64, 42u64).view_of())
+let data = blood_sklearn.make_classification_data(360u64, 12u64, 3u64, 99u64)
+let s_lr = blood_sklearn.mean_f64(blood_sklearn.cross_val_score_clf(.LogReg { c_reg: 1.0f64, max_iter: 150u64 }, true, data.x, data.y.view_of(), 5u64, 42u64).view_of())
+let s_rf = blood_sklearn.mean_f64(blood_sklearn.cross_val_score_clf(.RF { n_estimators: 40u64, max_depth: 10u64, seed: 42u64 }, false, data.x, data.y.view_of(), 5u64, 42u64).view_of())
+let s_hgb = blood_sklearn.mean_f64(blood_sklearn.cross_val_score_clf(.HistGBT { max_iter: 40u64, lr: 0.1f64, max_depth: 5u64 }, false, data.x, data.y.view_of(), 5u64, 42u64).view_of())
+let s_gnb = blood_sklearn.mean_f64(blood_sklearn.cross_val_score_clf(.GNB, false, data.x, data.y.view_of(), 5u64, 42u64).view_of())
 let names: Vec<str> = ["LogReg", "RandomForest", "HistGBT", "GaussianNB"]
 let vals: Vec<f64> = [s_lr, s_rf, s_hgb, s_gnb]
 book_svg(viz.bar_chart("5-Fold Stratified CV Accuracy", "mean accuracy", names.view_of(), vals.view_of()))?

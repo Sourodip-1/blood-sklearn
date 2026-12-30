@@ -1,4 +1,4 @@
-namespace sklearn
+namespace blood_sklearn
 
 // ============================================================================
 // GaussianProcessRegressor (RBF kernel + Cholesky posterior mean & std + LML)
