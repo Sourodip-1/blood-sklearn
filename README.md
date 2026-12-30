@@ -134,7 +134,7 @@ Pure Blood wins **14 / 15** CPU benchmarks decisively (up to **213×** on `Isola
 
 ## Documentation
 - Browse on GitHub: [docs/README.md](docs/README.md)
-- mdBook website: built and deployed automatically via [.github/workflows/mdbook.yml](.github/workflows/mdbook.yml) (enable **Settings → Pages → Source: GitHub Actions**)
+- mdBook website: built and deployed automatically via [.github/workflows/mdbook.yml](.github/workflows/mdbook.yml); add a `PAGES_TOKEN` repository secret with Pages write and repository administration permissions so the workflow can enable Pages on its first run.
 - Local preview: `mdbook serve --open` (uses [book.toml](book.toml) and [docs/SUMMARY.md](docs/SUMMARY.md))
 - Interactive tutorials: run with [`blood_book`](../blood_book/) (`./blood-book serve notebooks/01_classification.bbook`) and [`blood_viz`](../blood_viz/) inline SVG plots.
 
