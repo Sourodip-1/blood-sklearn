@@ -1,0 +1,321 @@
+namespace sklearn
+
+// ============================================================================
+// GaussianNB
+// ============================================================================
+pub struct GaussianNB {
+    pub var_smoothing: f64,
+    pub n_classes: u64,
+    pub n_features: u64,
+    pub class_log_prior: Vec<f64>,
+    pub theta: Matrix, // [n_classes, n_features]
+    pub var_: Matrix,  // [n_classes, n_features]
+}
+
+pub fn GaussianNB.new(var_smoothing: f64) -> GaussianNB {
+    GaussianNB {
+        var_smoothing,
+        n_classes: 0u64,
+        n_features: 0u64,
+        class_log_prior: Vec.new<f64>(),
+        theta: Matrix.zeros(0u64, 0u64),
+        var_: Matrix.zeros(0u64, 0u64),
+    }
+}
+
+pub fn GaussianNB.fit(mut est: GaussianNB, x: Matrix, y: [u64]) {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    est.n_features = d
+
+    // Global max variance for smoothing (matches sklearn)
+    let g_mean: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for r in 0u64..n {
+        let off = r * d
+        for c in 0u64..d { g_mean[c] = g_mean[c] + x.data[off + c] }
+    }
+    for c in 0u64..d { g_mean[c] = g_mean[c] / n.to_f64() }
+    let max_var: f64 = 0.0f64
+    for c in 0u64..d {
+        let vs: f64 = 0.0f64
+        for r in 0u64..n {
+            let diff = x.data[r * d + c] - g_mean[c]
+            vs = std.f64.fma(diff, diff, vs)
+        }
+        let v = vs / n.to_f64()
+        if v > max_var { max_var = v }
+    }
+    let eps = est.var_smoothing * max_var
+
+    let counts: Vec<u64> = Vec.filled<u64>(nc, 0u64)
+    let theta = Matrix.zeros(nc, d)
+    let var_m = Matrix.zeros(nc, d)
+    for r in 0u64..n {
+        let k = y[r]
+        counts[k] = counts[k] + 1u64
+        let x_off = r * d
+        let t_off = k * d
+        for c in 0u64..d {
+            theta.data[t_off + c] = theta.data[t_off + c] + x.data[x_off + c]
+        }
+    }
+    let log_prior: Vec<f64> = Vec.with_capacity<f64>(nc)
+    for k in 0u64..nc {
+        let cnt = std.f64.max(counts[k].to_f64(), 1.0f64)
+        log_prior.push(std.f64.ln(cnt / n.to_f64()))
+        let off = k * d
+        for c in 0u64..d { theta.data[off + c] = theta.data[off + c] / cnt }
+    }
+    for r in 0u64..n {
+        let k = y[r]
+        let x_off = r * d
+        let t_off = k * d
+        for c in 0u64..d {
+            let diff = x.data[x_off + c] - theta.data[t_off + c]
+            var_m.data[t_off + c] = std.f64.fma(diff, diff, var_m.data[t_off + c])
+        }
+    }
+    for k in 0u64..nc {
+        let cnt = std.f64.max(counts[k].to_f64(), 1.0f64)
+        let off = k * d
+        for c in 0u64..d { var_m.data[off + c] = var_m.data[off + c] / cnt + eps }
+    }
+    est.class_log_prior = log_prior
+    est.theta = theta
+    est.var_ = var_m
+}
+
+pub fn GaussianNB.predict_proba(est: GaussianNB, x: Matrix) -> Matrix {
+    let n = x.rows
+    let d = x.cols
+    let nc = est.n_classes
+    let out = Matrix.zeros(n, nc)
+    for r in 0u64..n {
+        let x_off = r * d
+        let o_off = r * nc
+        for k in 0u64..nc {
+            let t_off = k * d
+            let lp = est.class_log_prior[k]
+            let s: f64 = 0.0f64
+            for c in 0u64..d {
+                let v = est.var_.data[t_off + c]
+                let diff = x.data[x_off + c] - est.theta.data[t_off + c]
+                s = s - 0.5f64 * (std.f64.ln(std.f64.TAU * v) + (diff * diff) / v)
+            }
+            out.data[o_off + k] = lp + s
+        }
+        softmax_inplace(mut out.data.items.slice_mut(o_off, o_off + nc))
+    }
+    out
+}
+
+pub fn GaussianNB.predict(est: GaussianNB, x: Matrix) -> Vec<u64> {
+    let proba = est.predict_proba(x)
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for r in 0u64..x.rows {
+        out.push(argmax_f64(proba.row(r)))
+    }
+    out
+}
+
+// ============================================================================
+// MultinomialNB
+// ============================================================================
+pub struct MultinomialNB {
+    pub alpha: f64,
+    pub n_classes: u64,
+    pub class_log_prior: Vec<f64>,
+    pub feature_log_prob: Matrix,
+}
+
+pub fn MultinomialNB.new(alpha: f64) -> MultinomialNB {
+    MultinomialNB {
+        alpha, n_classes: 0u64, class_log_prior: Vec.new<f64>(), feature_log_prob: Matrix.zeros(0u64, 0u64),
+    }
+}
+
+pub fn MultinomialNB.fit(mut est: MultinomialNB, x: Matrix, y: [u64]) {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let counts: Vec<u64> = Vec.filled<u64>(nc, 0u64)
+    let fc = Matrix.filled(nc, d, est.alpha)
+    for r in 0u64..n {
+        let k = y[r]
+        counts[k] = counts[k] + 1u64
+        let x_off = r * d
+        let f_off = k * d
+        for c in 0u64..d { fc.data[f_off + c] = fc.data[f_off + c] + x.data[x_off + c] }
+    }
+    let log_prior: Vec<f64> = Vec.with_capacity<f64>(nc)
+    for k in 0u64..nc {
+        log_prior.push(std.f64.ln(std.f64.max(counts[k].to_f64(), 1.0f64) / n.to_f64()))
+        let off = k * d
+        let total = sum_f64(fc.data.view_of()[off..(off + d)])
+        let log_t = std.f64.ln(std.f64.max(total, 1e-12f64))
+        for c in 0u64..d { fc.data[off + c] = std.f64.ln(fc.data[off + c]) - log_t }
+    }
+    est.class_log_prior = log_prior
+    est.feature_log_prob = fc
+}
+
+pub fn MultinomialNB.predict(est: MultinomialNB, x: Matrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for r in 0u64..x.rows {
+        let row = x.row(r)
+        let best_k: u64 = 0u64
+        let best_s = std.f64.NEG_INFINITY
+        for k in 0u64..est.n_classes {
+            let s = est.class_log_prior[k] + dot_f64(row, est.feature_log_prob.row(k))
+            if s > best_s { best_s = s; best_k = k }
+        }
+        out.push(best_k)
+    }
+    out
+}
+
+// ============================================================================
+// BernoulliNB
+// ============================================================================
+pub struct BernoulliNB {
+    pub alpha: f64,
+    pub binarize: f64,
+    pub n_classes: u64,
+    pub class_log_prior: Vec<f64>,
+    pub log_p: Matrix,
+    pub log_1mp: Matrix,
+}
+
+pub fn BernoulliNB.new(alpha: f64, binarize: f64) -> BernoulliNB {
+    BernoulliNB {
+        alpha, binarize, n_classes: 0u64,
+        class_log_prior: Vec.new<f64>(),
+        log_p: Matrix.zeros(0u64, 0u64),
+        log_1mp: Matrix.zeros(0u64, 0u64),
+    }
+}
+
+pub fn BernoulliNB.fit(mut est: BernoulliNB, x: Matrix, y: [u64]) {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let counts: Vec<u64> = Vec.filled<u64>(nc, 0u64)
+    let fc = Matrix.filled(nc, d, est.alpha)
+    for r in 0u64..n {
+        let k = y[r]
+        counts[k] = counts[k] + 1u64
+        let x_off = r * d
+        let f_off = k * d
+        for c in 0u64..d {
+            if x.data[x_off + c] > est.binarize {
+                fc.data[f_off + c] = fc.data[f_off + c] + 1.0f64
+            }
+        }
+    }
+    let lp = Matrix.zeros(nc, d)
+    let l1 = Matrix.zeros(nc, d)
+    let prior: Vec<f64> = Vec.with_capacity<f64>(nc)
+    for k in 0u64..nc {
+        prior.push(std.f64.ln(std.f64.max(counts[k].to_f64(), 1.0f64) / n.to_f64()))
+        let denom = counts[k].to_f64() + 2.0f64 * est.alpha
+        let off = k * d
+        for c in 0u64..d {
+            let p = fc.data[off + c] / denom
+            lp.data[off + c] = std.f64.ln(p)
+            l1.data[off + c] = std.f64.ln(1.0f64 - p)
+        }
+    }
+    est.class_log_prior = prior
+    est.log_p = lp
+    est.log_1mp = l1
+}
+
+pub fn BernoulliNB.predict(est: BernoulliNB, x: Matrix) -> Vec<u64> {
+    let d = x.cols
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for r in 0u64..x.rows {
+        let x_off = r * d
+        let best_k: u64 = 0u64
+        let best_s = std.f64.NEG_INFINITY
+        for k in 0u64..est.n_classes {
+            let s = est.class_log_prior[k]
+            let off = k * d
+            for c in 0u64..d {
+                s = s + (if x.data[x_off + c] > est.binarize {
+                    est.log_p.data[off + c]
+                } else {
+                    est.log_1mp.data[off + c]
+                })
+            }
+            if s > best_s { best_s = s; best_k = k }
+        }
+        out.push(best_k)
+    }
+    out
+}
+
+// ============================================================================
+// ComplementNB
+// ============================================================================
+pub struct ComplementNB {
+    pub alpha: f64,
+    pub n_classes: u64,
+    pub feature_log_prob: Matrix,
+}
+
+pub fn ComplementNB.new(alpha: f64) -> ComplementNB {
+    ComplementNB { alpha, n_classes: 0u64, feature_log_prob: Matrix.zeros(0u64, 0u64) }
+}
+
+pub fn ComplementNB.fit(mut est: ComplementNB, x: Matrix, y: [u64]) {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let fc = Matrix.zeros(nc, d)
+    let total_f: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for r in 0u64..n {
+        let k = y[r]
+        let x_off = r * d
+        let f_off = k * d
+        for c in 0u64..d {
+            let v = x.data[x_off + c]
+            fc.data[f_off + c] = fc.data[f_off + c] + v
+            total_f[c] = total_f[c] + v
+        }
+    }
+    let w = Matrix.zeros(nc, d)
+    for k in 0u64..nc {
+        let off = k * d
+        let comp_sum: f64 = 0.0f64
+        for c in 0u64..d { comp_sum = comp_sum + (total_f[c] - fc.data[off + c]) + est.alpha }
+        let abs_sum: f64 = 0.0f64
+        for c in 0u64..d {
+            let val = std.f64.ln(((total_f[c] - fc.data[off + c]) + est.alpha) / comp_sum)
+            w.data[off + c] = val
+            abs_sum = abs_sum + std.f64.abs(val)
+        }
+        let inv = if abs_sum > 1e-12f64 { 1.0f64 / abs_sum } else { 1.0f64 }
+        for c in 0u64..d { w.data[off + c] = -w.data[off + c] * inv }
+    }
+    est.feature_log_prob = w
+}
+
+pub fn ComplementNB.predict(est: ComplementNB, x: Matrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for r in 0u64..x.rows {
+        let row = x.row(r)
+        let best_k: u64 = 0u64
+        let best_s = std.f64.NEG_INFINITY
+        for k in 0u64..est.n_classes {
+            let s = dot_f64(row, est.feature_log_prob.row(k))
+            if s > best_s { best_s = s; best_k = k }
+        }
+        out.push(best_k)
+    }
+    out
+}

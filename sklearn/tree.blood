@@ -1,0 +1,549 @@
+namespace sklearn
+
+// ============================================================================
+// Flat-arena DecisionTreeNode (cache-friendly, zero per-node heap alloc)
+// ============================================================================
+@derive(Copy)
+pub struct TreeNode {
+    pub feature: u64,
+    pub threshold: f64,
+    pub left: i64,      // -1 for leaf
+    pub right: i64,
+    pub value: f64,     // predicted class (as f64) or regression value
+    pub impurity: f64,
+    pub n_samples: u64,
+    pub proba_off: u64, // offset into tree's flat proba table (for classifiers)
+}
+
+@derive(Copy)
+pub enum TreeCriterion {
+    Gini,
+    Entropy,
+}
+
+priv fn impurity_from_counts(counts: [u64], total: u64, crit: TreeCriterion) -> f64 {
+    if total == 0u64 { return 0.0f64 }
+    let inv = 1.0f64 / total.to_f64()
+    match crit {
+        .Gini => {
+            let sq: f64 = 0.0f64
+            for c in 0u64..counts.len() {
+                let p = counts[c].to_f64() * inv
+                sq = std.f64.fma(p, p, sq)
+            }
+            1.0f64 - sq
+        }
+        .Entropy => {
+            let ent: f64 = 0.0f64
+            for c in 0u64..counts.len() {
+                if counts[c] > 0u64 {
+                    let p = counts[c].to_f64() * inv
+                    ent = ent - p * std.f64.log2(p)
+                }
+            }
+            ent
+        }
+    }
+}
+
+priv fn pick_feature_subset(
+    d: u64, max_features: u64, mut feat_perm: [u64], mut rng: std.rand.Rng,
+) -> u64 {
+    let k = if max_features == 0u64 || max_features >= d { d } else { max_features }
+    if k == d {
+        for i in 0u64..d { feat_perm[i] = i }
+        return d
+    }
+    // Partial Fisher-Yates (O(k), zero alloc)
+    for i in 0u64..d { feat_perm[i] = i }
+    for i in 0u64..k {
+        let j = i + rng.below(d - i)
+        let t = feat_perm[i]
+        feat_perm[i] = feat_perm[j]
+        feat_perm[j] = t
+    }
+    k
+}
+
+// ============================================================================
+// DecisionTreeClassifier (flat arena + zero-alloc split buffer!)
+// ============================================================================
+pub struct DecisionTreeClassifier {
+    pub criterion: TreeCriterion,
+    pub max_depth: u64,
+    pub min_samples_split: u64,
+    pub min_samples_leaf: u64,
+    pub max_features: u64, // 0 = all features
+    pub extra_trees: bool, // randomized single threshold per feature
+    pub seed: u64,
+    pub n_classes: u64,
+    pub n_features: u64,
+    pub nodes: Vec<TreeNode>,
+    pub proba_table: Vec<f64>,
+    pub feature_importances: Vec<f64>,
+}
+
+pub fn DecisionTreeClassifier.new(
+    criterion: TreeCriterion, max_depth: u64, min_samples_split: u64, min_samples_leaf: u64,
+    max_features: u64, seed: u64,
+) -> DecisionTreeClassifier {
+    DecisionTreeClassifier {
+        criterion, max_depth, min_samples_split, min_samples_leaf, max_features,
+        extra_trees: false, seed, n_classes: 0u64, n_features: 0u64,
+        nodes: Vec.new<TreeNode>(), proba_table: Vec.new<f64>(),
+        feature_importances: Vec.new<f64>(),
+    }
+}
+
+priv fn build_cls_tree_node(
+    xt: Matrix, // transposed [d, n] for blazing cache-local column access!
+    y: [u64],
+    nc: u64,
+    crit: TreeCriterion,
+    max_depth: u64,
+    min_split: u64,
+    min_leaf: u64,
+    max_features: u64,
+    extra: bool,
+    mut samples: [u64],
+    depth: u64,
+    mut nodes: Vec<TreeNode>,
+    mut proba_table: Vec<f64>,
+    mut importances: [f64],
+    mut feat_perm: [u64],
+    mut left_cnt: [u64],
+    mut tot_cnt: [u64],
+    mut rng: std.rand.Rng,
+) -> i64 {
+    let n_here = samples.len()
+    let d = xt.rows
+    zero_u64(mut tot_cnt)
+    for i in 0u64..n_here {
+        let lbl = y[samples[i]]
+        tot_cnt[lbl] = tot_cnt[lbl] + 1u64
+    }
+    let best_cls = argmax_u64(tot_cnt)
+    let cur_imp = impurity_from_counts(tot_cnt, n_here, crit)
+    let proba_off = proba_table.len()
+    let inv_n = 1.0f64 / std.f64.max(n_here.to_f64(), 1.0f64)
+    for c in 0u64..nc {
+        proba_table.push(tot_cnt[c].to_f64() * inv_n)
+    }
+
+    let node_id = nodes.len().to_i64()
+    nodes.push(TreeNode {
+        feature: 0u64, threshold: 0.0f64, left: -1i64, right: -1i64,
+        value: best_cls.to_f64(), impurity: cur_imp, n_samples: n_here, proba_off,
+    })
+
+    if depth >= max_depth || n_here < min_split || cur_imp < 1e-12f64 || tot_cnt[best_cls] == n_here {
+        return node_id
+    }
+
+    let n_try = pick_feature_subset(d, max_features, mut feat_perm, mut rng)
+    let best_gain: f64 = 0.0f64
+    let best_feat: u64 = 0u64
+    let best_thresh: f64 = 0.0f64
+    let found = false
+
+    for fi in 0u64..n_try {
+        let f = feat_perm[fi]
+        let col = xt.row(f)
+        if extra {
+            let mn = col[samples[0u64]]
+            let mx = mn
+            for i in 1u64..n_here {
+                let v = col[samples[i]]
+                if v < mn { mn = v }
+                if v > mx { mx = v }
+            }
+            if mx - mn < 1e-12f64 { continue }
+            let thr = rng.range_f64(mn, mx)
+            zero_u64(mut left_cnt)
+            let nl: u64 = 0u64
+            for i in 0u64..n_here {
+                let si = samples[i]
+                if col[si] <= thr {
+                    left_cnt[y[si]] = left_cnt[y[si]] + 1u64
+                    nl = nl + 1u64
+                }
+            }
+            let nr = n_here - nl
+            if nl < min_leaf || nr < min_leaf { continue }
+            let il = impurity_from_counts(left_cnt, nl, crit)
+            let right_sq: f64 = 0.0f64
+            let right_ent: f64 = 0.0f64
+            let inv_r = 1.0f64 / nr.to_f64()
+            for c in 0u64..nc {
+                let rc = tot_cnt[c] - left_cnt[c]
+                if rc > 0u64 {
+                    let p = rc.to_f64() * inv_r
+                    right_sq = std.f64.fma(p, p, right_sq)
+                    right_ent = right_ent - p * std.f64.log2(p)
+                }
+            }
+            let ir = match crit { .Gini => 1.0f64 - right_sq, .Entropy => right_ent }
+            let gain = cur_imp - (nl.to_f64() * il + nr.to_f64() * ir) * inv_n
+            if gain > best_gain {
+                best_gain = gain
+                best_feat = f
+                best_thresh = thr
+                found = true
+            }
+        } else {
+            // Exact sorted split search on column `f`
+            sort_idx_by_f64(col, mut samples)
+            zero_u64(mut left_cnt)
+            for i in 0u64..(n_here - 1u64) {
+                let si = samples[i]
+                let lbl = y[si]
+                left_cnt[lbl] = left_cnt[lbl] + 1u64
+                let nl = i + 1u64
+                let nr = n_here - nl
+                let v_cur = col[si]
+                let v_nxt = col[samples[i + 1u64]]
+                if v_nxt - v_cur <= 1e-12f64 { continue }
+                if nl < min_leaf || nr < min_leaf { continue }
+                let il = impurity_from_counts(left_cnt, nl, crit)
+                let inv_r = 1.0f64 / nr.to_f64()
+                let ir: f64 = match crit {
+                    .Gini => {
+                        let sq: f64 = 0.0f64
+                        for c in 0u64..nc {
+                            let rc = tot_cnt[c] - left_cnt[c]
+                            let p = rc.to_f64() * inv_r
+                            sq = std.f64.fma(p, p, sq)
+                        }
+                        1.0f64 - sq
+                    }
+                    .Entropy => {
+                        let e: f64 = 0.0f64
+                        for c in 0u64..nc {
+                            let rc = tot_cnt[c] - left_cnt[c]
+                            if rc > 0u64 {
+                                let p = rc.to_f64() * inv_r
+                                e = e - p * std.f64.log2(p)
+                            }
+                        }
+                        e
+                    }
+                }
+                let gain = cur_imp - (nl.to_f64() * il + nr.to_f64() * ir) * inv_n
+                if gain > best_gain {
+                    best_gain = gain
+                    best_feat = f
+                    best_thresh = 0.5f64 * (v_cur + v_nxt)
+                    found = true
+                }
+            }
+        }
+    }
+
+    if !found || best_gain <= 1e-12f64 {
+        return node_id
+    }
+
+    importances[best_feat] = importances[best_feat] + n_here.to_f64() * best_gain
+
+    // Partition samples in-place around best_thresh
+    let col_b = xt.row(best_feat)
+    let split_pos: u64 = 0u64
+    for i in 0u64..n_here {
+        if col_b[samples[i]] <= best_thresh {
+            let t = samples[split_pos]
+            samples[split_pos] = samples[i]
+            samples[i] = t
+            split_pos = split_pos + 1u64
+        }
+    }
+    if split_pos == 0u64 || split_pos == n_here {
+        return node_id
+    }
+
+    let l_id = build_cls_tree_node(
+        xt, y, nc, crit, max_depth, min_split, min_leaf, max_features, extra,
+        mut samples[0u64..split_pos], depth + 1u64, mut nodes, mut proba_table,
+        mut importances, mut feat_perm, mut left_cnt, mut tot_cnt, mut rng,
+    )
+    let r_id = build_cls_tree_node(
+        xt, y, nc, crit, max_depth, min_split, min_leaf, max_features, extra,
+        mut samples[split_pos..n_here], depth + 1u64, mut nodes, mut proba_table,
+        mut importances, mut feat_perm, mut left_cnt, mut tot_cnt, mut rng,
+    )
+    nodes[node_id.to_u64()] = TreeNode {
+        feature: best_feat, threshold: best_thresh, left: l_id, right: r_id,
+        value: best_cls.to_f64(), impurity: cur_imp, n_samples: n_here, proba_off,
+    }
+    node_id
+}
+
+pub fn DecisionTreeClassifier.fit_indices(
+    mut est: DecisionTreeClassifier, xt: Matrix, y: [u64], nc: u64, mut sample_idx: [u64],
+) {
+    let d = xt.rows
+    est.n_classes = nc
+    est.n_features = d
+    let importances: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    let feat_perm: Vec<u64> = Vec.filled<u64>(d, 0u64)
+    let left_cnt: Vec<u64> = Vec.filled<u64>(nc, 0u64)
+    let tot_cnt: Vec<u64> = Vec.filled<u64>(nc, 0u64)
+    let rng = std.rand.seeded(est.seed)
+    let nodes: Vec<TreeNode> = Vec.with_capacity<TreeNode>(128u64)
+    let pt: Vec<f64> = Vec.with_capacity<f64>(128u64 * nc)
+    let _ = build_cls_tree_node(
+        xt, y, nc, est.criterion, est.max_depth, est.min_samples_split, est.min_samples_leaf,
+        est.max_features, est.extra_trees, mut sample_idx, 0u64, mut nodes, mut pt,
+        mut importances.items.slice_mut(0u64, d),
+        mut feat_perm.items.slice_mut(0u64, d),
+        mut left_cnt.items.slice_mut(0u64, nc),
+        mut tot_cnt.items.slice_mut(0u64, nc),
+        mut rng,
+    )
+    let sum_imp = sum_f64(importances.view_of())
+    if sum_imp > 0.0f64 {
+        scal_f64(1.0f64 / sum_imp, mut importances.items.slice_mut(0u64, d))
+    }
+    est.nodes = nodes
+    est.proba_table = pt
+    est.feature_importances = importances
+}
+
+pub fn DecisionTreeClassifier.fit(mut est: DecisionTreeClassifier, x: Matrix, y: [u64]) {
+    let n = x.rows
+    let nc = num_classes(y)
+    let xt = x.transpose()
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    est.fit_indices(xt, y, nc, mut idx.items.slice_mut(0u64, n))
+}
+
+pub fn DecisionTreeClassifier.predict_one(est: DecisionTreeClassifier, row: [f64]) -> u64 {
+    let nid: u64 = 0u64
+    while est.nodes[nid].left >= 0i64 {
+        let node = est.nodes[nid]
+        nid = if row[node.feature] <= node.threshold { node.left.to_u64() } else { node.right.to_u64() }
+    }
+    est.nodes[nid].value.to_u64()
+}
+
+pub fn DecisionTreeClassifier.predict_proba_one(est: DecisionTreeClassifier, row: [f64]) -> [f64] {
+    let nid: u64 = 0u64
+    while est.nodes[nid].left >= 0i64 {
+        let node = est.nodes[nid]
+        nid = if row[node.feature] <= node.threshold { node.left.to_u64() } else { node.right.to_u64() }
+    }
+    let off = est.nodes[nid].proba_off
+    est.proba_table.view_of()[off..(off + est.n_classes)]
+}
+
+pub fn DecisionTreeClassifier.predict(est: DecisionTreeClassifier, x: Matrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for r in 0u64..x.rows { out.push(est.predict_one(x.row(r))) }
+    out
+}
+
+pub fn DecisionTreeClassifier.predict_proba(est: DecisionTreeClassifier, x: Matrix) -> Matrix {
+    let out = Matrix.zeros(x.rows, est.n_classes)
+    for r in 0u64..x.rows {
+        let p = est.predict_proba_one(x.row(r))
+        let off = r * est.n_classes
+        for c in 0u64..est.n_classes { out.data[off + c] = p[c] }
+    }
+    out
+}
+
+// ============================================================================
+// DecisionTreeRegressor (MSE flat arena!)
+// ============================================================================
+pub struct DecisionTreeRegressor {
+    pub max_depth: u64,
+    pub min_samples_split: u64,
+    pub min_samples_leaf: u64,
+    pub max_features: u64,
+    pub extra_trees: bool,
+    pub seed: u64,
+    pub n_features: u64,
+    pub nodes: Vec<TreeNode>,
+    pub feature_importances: Vec<f64>,
+}
+
+pub fn DecisionTreeRegressor.new(
+    max_depth: u64, min_samples_split: u64, min_samples_leaf: u64, max_features: u64, seed: u64,
+) -> DecisionTreeRegressor {
+    DecisionTreeRegressor {
+        max_depth, min_samples_split, min_samples_leaf, max_features,
+        extra_trees: false, seed, n_features: 0u64,
+        nodes: Vec.new<TreeNode>(), feature_importances: Vec.new<f64>(),
+    }
+}
+
+priv fn build_reg_tree_node(
+    xt: Matrix, y: [f64],
+    max_depth: u64, min_split: u64, min_leaf: u64, max_features: u64, extra: bool,
+    mut samples: [u64], depth: u64,
+    mut nodes: Vec<TreeNode>,
+    mut importances: [f64],
+    mut feat_perm: [u64],
+    mut rng: std.rand.Rng,
+) -> i64 {
+    let n_here = samples.len()
+    let d = xt.rows
+    let sum_y: f64 = 0.0f64
+    let sum_y2: f64 = 0.0f64
+    for i in 0u64..n_here {
+        let yi = y[samples[i]]
+        sum_y = sum_y + yi
+        sum_y2 = std.f64.fma(yi, yi, sum_y2)
+    }
+    let nf = n_here.to_f64()
+    let mean_y = sum_y / nf
+    let cur_mse = std.f64.max(0.0f64, sum_y2 / nf - mean_y * mean_y)
+
+    let node_id = nodes.len().to_i64()
+    nodes.push(TreeNode {
+        feature: 0u64, threshold: 0.0f64, left: -1i64, right: -1i64,
+        value: mean_y, impurity: cur_mse, n_samples: n_here, proba_off: 0u64,
+    })
+
+    if depth >= max_depth || n_here < min_split || cur_mse < 1e-12f64 {
+        return node_id
+    }
+
+    let n_try = pick_feature_subset(d, max_features, mut feat_perm, mut rng)
+    let best_score: f64 = sum_y * sum_y / nf // maximize sum_l^2/nl + sum_r^2/nr
+    let best_feat: u64 = 0u64
+    let best_thresh: f64 = 0.0f64
+    let found = false
+
+    for fi in 0u64..n_try {
+        let f = feat_perm[fi]
+        let col = xt.row(f)
+        if extra {
+            let mn = col[samples[0u64]]
+            let mx = mn
+            for i in 1u64..n_here {
+                let v = col[samples[i]]
+                if v < mn { mn = v }
+                if v > mx { mx = v }
+            }
+            if mx - mn < 1e-12f64 { continue }
+            let thr = rng.range_f64(mn, mx)
+            let sl: f64 = 0.0f64
+            let nl: u64 = 0u64
+            for i in 0u64..n_here {
+                let si = samples[i]
+                if col[si] <= thr {
+                    sl = sl + y[si]
+                    nl = nl + 1u64
+                }
+            }
+            let nr = n_here - nl
+            if nl < min_leaf || nr < min_leaf { continue }
+            let sr = sum_y - sl
+            let sc = (sl * sl) / nl.to_f64() + (sr * sr) / nr.to_f64()
+            if sc > best_score {
+                best_score = sc
+                best_feat = f
+                best_thresh = thr
+                found = true
+            }
+        } else {
+            sort_idx_by_f64(col, mut samples)
+            let sl: f64 = 0.0f64
+            for i in 0u64..(n_here - 1u64) {
+                let si = samples[i]
+                sl = sl + y[si]
+                let nl = i + 1u64
+                let nr = n_here - nl
+                let v_cur = col[si]
+                let v_nxt = col[samples[i + 1u64]]
+                if v_nxt - v_cur <= 1e-12f64 { continue }
+                if nl < min_leaf || nr < min_leaf { continue }
+                let sr = sum_y - sl
+                let sc = (sl * sl) / nl.to_f64() + (sr * sr) / nr.to_f64()
+                if sc > best_score {
+                    best_score = sc
+                    best_feat = f
+                    best_thresh = 0.5f64 * (v_cur + v_nxt)
+                    found = true
+                }
+            }
+        }
+    }
+
+    if !found { return node_id }
+    let gain = (best_score - sum_y * sum_y / nf)
+    if gain <= 1e-12f64 { return node_id }
+    importances[best_feat] = importances[best_feat] + gain
+
+    let col_b = xt.row(best_feat)
+    let split_pos: u64 = 0u64
+    for i in 0u64..n_here {
+        if col_b[samples[i]] <= best_thresh {
+            let t = samples[split_pos]
+            samples[split_pos] = samples[i]
+            samples[i] = t
+            split_pos = split_pos + 1u64
+        }
+    }
+    if split_pos == 0u64 || split_pos == n_here { return node_id }
+
+    let l_id = build_reg_tree_node(
+        xt, y, max_depth, min_split, min_leaf, max_features, extra,
+        mut samples[0u64..split_pos], depth + 1u64, mut nodes, mut importances, mut feat_perm, mut rng,
+    )
+    let r_id = build_reg_tree_node(
+        xt, y, max_depth, min_split, min_leaf, max_features, extra,
+        mut samples[split_pos..n_here], depth + 1u64, mut nodes, mut importances, mut feat_perm, mut rng,
+    )
+    nodes[node_id.to_u64()] = TreeNode {
+        feature: best_feat, threshold: best_thresh, left: l_id, right: r_id,
+        value: mean_y, impurity: cur_mse, n_samples: n_here, proba_off: 0u64,
+    }
+    node_id
+}
+
+pub fn DecisionTreeRegressor.fit_indices(
+    mut est: DecisionTreeRegressor, xt: Matrix, y: [f64], mut sample_idx: [u64],
+) {
+    let d = xt.rows
+    est.n_features = d
+    let importances: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    let feat_perm: Vec<u64> = Vec.filled<u64>(d, 0u64)
+    let rng = std.rand.seeded(est.seed)
+    let nodes: Vec<TreeNode> = Vec.with_capacity<TreeNode>(128u64)
+    let _ = build_reg_tree_node(
+        xt, y, est.max_depth, est.min_samples_split, est.min_samples_leaf,
+        est.max_features, est.extra_trees, mut sample_idx, 0u64, mut nodes,
+        mut importances.items.slice_mut(0u64, d),
+        mut feat_perm.items.slice_mut(0u64, d),
+        mut rng,
+    )
+    let s = sum_f64(importances.view_of())
+    if s > 0.0f64 { scal_f64(1.0f64 / s, mut importances.items.slice_mut(0u64, d)) }
+    est.nodes = nodes
+    est.feature_importances = importances
+}
+
+pub fn DecisionTreeRegressor.fit(mut est: DecisionTreeRegressor, x: Matrix, y: [f64]) {
+    let n = x.rows
+    let xt = x.transpose()
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    est.fit_indices(xt, y, mut idx.items.slice_mut(0u64, n))
+}
+
+pub fn DecisionTreeRegressor.predict_one(est: DecisionTreeRegressor, row: [f64]) -> f64 {
+    let nid: u64 = 0u64
+    while est.nodes[nid].left >= 0i64 {
+        let node = est.nodes[nid]
+        nid = if row[node.feature] <= node.threshold { node.left.to_u64() } else { node.right.to_u64() }
+    }
+    est.nodes[nid].value
+}
+
+pub fn DecisionTreeRegressor.predict(est: DecisionTreeRegressor, x: Matrix) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(x.rows)
+    for r in 0u64..x.rows { out.push(est.predict_one(x.row(r))) }
+    out
+}

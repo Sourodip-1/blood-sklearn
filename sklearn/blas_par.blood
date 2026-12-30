@@ -1,0 +1,968 @@
+namespace sklearn
+
+// ============================================================================
+// Pure-Blood GotoBLAS / OpenBLAS-style Cache-Packed Parallel BLAS Engine
+// - Zero C / zero external BLAS dependencies
+// - Explicit AVX2/FMA register-tiled micro-kernels (4x8 f64x4, 6x16 f32x8)
+// - L1/L2 cache panel packing per worker thread (zero lock contention)
+// - Single-pass fused dsyrk + X^T y + column means (eliminates X copy!)
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Register-tiled 4x8 f64x4 micro-kernel for symmetric upper-triangle dsyrk:
+//    Given panel A_blk [bk, d] (row-major chunk of X), accumulates
+//    G[i0..i0+4, j0..j0+8] += sum_{k=0..bk} X[k, i0..i0+4]^T * X[k, j0..j0+8]
+//    Note: all 8 f64x4 accumulators stay pinned in YMM registers!
+// ----------------------------------------------------------------------------
+priv fn dsyrk_micro_4x8(
+    x: [f64], r0: u64, r1: u64, d: u64,
+    mut g: [f64], i0: u64, j0: u64,
+) {
+    let g0 = i0 * d + j0
+    let g1 = g0 + d
+    let g2 = g1 + d
+    let g3 = g2 + d
+
+    let c00 = std.simd.f64x4.load_slice(g, g0)
+    let c01 = std.simd.f64x4.load_slice(g, g0 + 4u64)
+    let c10 = std.simd.f64x4.load_slice(g, g1)
+    let c11 = std.simd.f64x4.load_slice(g, g1 + 4u64)
+    let c20 = std.simd.f64x4.load_slice(g, g2)
+    let c21 = std.simd.f64x4.load_slice(g, g2 + 4u64)
+    let c30 = std.simd.f64x4.load_slice(g, g3)
+    let c31 = std.simd.f64x4.load_slice(g, g3 + 4u64)
+
+    for r in r0..r1 {
+        let off = r * d
+        let b0 = std.simd.f64x4.load_slice(x, off + j0)
+        let b1 = std.simd.f64x4.load_slice(x, off + j0 + 4u64)
+
+        let a0 = std.simd.f64x4.splat(x[off + i0])
+        c00 = std.simd.f64x4.fma(a0, b0, c00)
+        c01 = std.simd.f64x4.fma(a0, b1, c01)
+
+        let a1 = std.simd.f64x4.splat(x[off + i0 + 1u64])
+        c10 = std.simd.f64x4.fma(a1, b0, c10)
+        c11 = std.simd.f64x4.fma(a1, b1, c11)
+
+        let a2 = std.simd.f64x4.splat(x[off + i0 + 2u64])
+        c20 = std.simd.f64x4.fma(a2, b0, c20)
+        c21 = std.simd.f64x4.fma(a2, b1, c21)
+
+        let a3 = std.simd.f64x4.splat(x[off + i0 + 3u64])
+        c30 = std.simd.f64x4.fma(a3, b0, c30)
+        c31 = std.simd.f64x4.fma(a3, b1, c31)
+    }
+
+    std.simd.f64x4.store_slice(c00, mut g, g0)
+    std.simd.f64x4.store_slice(c01, mut g, g0 + 4u64)
+    std.simd.f64x4.store_slice(c10, mut g, g1)
+    std.simd.f64x4.store_slice(c11, mut g, g1 + 4u64)
+    std.simd.f64x4.store_slice(c20, mut g, g2)
+    std.simd.f64x4.store_slice(c21, mut g, g2 + 4u64)
+    std.simd.f64x4.store_slice(c30, mut g, g3)
+    std.simd.f64x4.store_slice(c31, mut g, g3 + 4u64)
+}
+
+// 4x12 micro-kernel (12 accumulators + 3 B + 1 A = 16 YMM registers — max Haswell throughput!)
+priv fn dsyrk_micro_4x12(
+    x: [f64], r0: u64, r1: u64, d: u64,
+    mut g: [f64], i0: u64, j0: u64,
+) {
+    let g0 = i0 * d + j0
+    let g1 = g0 + d
+    let g2 = g1 + d
+    let g3 = g2 + d
+
+    let c00 = std.simd.f64x4.load_slice(g, g0)
+    let c01 = std.simd.f64x4.load_slice(g, g0 + 4u64)
+    let c02 = std.simd.f64x4.load_slice(g, g0 + 8u64)
+    let c10 = std.simd.f64x4.load_slice(g, g1)
+    let c11 = std.simd.f64x4.load_slice(g, g1 + 4u64)
+    let c12 = std.simd.f64x4.load_slice(g, g1 + 8u64)
+    let c20 = std.simd.f64x4.load_slice(g, g2)
+    let c21 = std.simd.f64x4.load_slice(g, g2 + 4u64)
+    let c22 = std.simd.f64x4.load_slice(g, g2 + 8u64)
+    let c30 = std.simd.f64x4.load_slice(g, g3)
+    let c31 = std.simd.f64x4.load_slice(g, g3 + 4u64)
+    let c32 = std.simd.f64x4.load_slice(g, g3 + 8u64)
+
+    for r in r0..r1 {
+        let off = r * d
+        let b0 = std.simd.f64x4.load_slice(x, off + j0)
+        let b1 = std.simd.f64x4.load_slice(x, off + j0 + 4u64)
+        let b2 = std.simd.f64x4.load_slice(x, off + j0 + 8u64)
+
+        let a0 = std.simd.f64x4.splat(x[off + i0])
+        c00 = std.simd.f64x4.fma(a0, b0, c00)
+        c01 = std.simd.f64x4.fma(a0, b1, c01)
+        c02 = std.simd.f64x4.fma(a0, b2, c02)
+
+        let a1 = std.simd.f64x4.splat(x[off + i0 + 1u64])
+        c10 = std.simd.f64x4.fma(a1, b0, c10)
+        c11 = std.simd.f64x4.fma(a1, b1, c11)
+        c12 = std.simd.f64x4.fma(a1, b2, c12)
+
+        let a2 = std.simd.f64x4.splat(x[off + i0 + 2u64])
+        c20 = std.simd.f64x4.fma(a2, b0, c20)
+        c21 = std.simd.f64x4.fma(a2, b1, c21)
+        c22 = std.simd.f64x4.fma(a2, b2, c22)
+
+        let a3 = std.simd.f64x4.splat(x[off + i0 + 3u64])
+        c30 = std.simd.f64x4.fma(a3, b0, c30)
+        c31 = std.simd.f64x4.fma(a3, b1, c31)
+        c32 = std.simd.f64x4.fma(a3, b2, c32)
+    }
+
+    std.simd.f64x4.store_slice(c00, mut g, g0)
+    std.simd.f64x4.store_slice(c01, mut g, g0 + 4u64)
+    std.simd.f64x4.store_slice(c02, mut g, g0 + 8u64)
+    std.simd.f64x4.store_slice(c10, mut g, g1)
+    std.simd.f64x4.store_slice(c11, mut g, g1 + 4u64)
+    std.simd.f64x4.store_slice(c12, mut g, g1 + 8u64)
+    std.simd.f64x4.store_slice(c20, mut g, g2)
+    std.simd.f64x4.store_slice(c21, mut g, g2 + 4u64)
+    std.simd.f64x4.store_slice(c22, mut g, g2 + 8u64)
+    std.simd.f64x4.store_slice(c30, mut g, g3)
+    std.simd.f64x4.store_slice(c31, mut g, g3 + 4u64)
+    std.simd.f64x4.store_slice(c32, mut g, g3 + 8u64)
+}
+
+// Compute X^T X upper triangle for rows [row_start, row_end) into g_loc [d, d]
+// using L2 row blocking (bk=128) + register-tiled 4x12 / 4x8 f64x4 micro-kernels.
+priv fn dsyrk_rows_chunk(
+    x: [f64], d: u64, row_start: u64, row_end: u64, mut g_loc: [f64],
+) {
+    let bk: u64 = 128u64
+    let r0 = row_start
+    while r0 < row_end {
+        let r1 = std.num.min(r0 + bk, row_end)
+        let i0: u64 = 0u64
+        while i0 + 4u64 <= d {
+            // Diagonal 4x4 block (only fill upper triangle!)
+            for r in r0..r1 {
+                let off = r * d
+                for ii in i0..(i0 + 4u64) {
+                    let xi = x[off + ii]
+                    let g_row = ii * d
+                    for jj in ii..(i0 + 4u64) {
+                        g_loc[g_row + jj] = std.f64.fma(xi, x[off + jj], g_loc[g_row + jj])
+                    }
+                }
+            }
+            let j0 = i0 + 4u64
+            while j0 + 12u64 <= d {
+                dsyrk_micro_4x12(x, r0, r1, d, mut g_loc, i0, j0)
+                j0 = j0 + 12u64
+            }
+            while j0 + 8u64 <= d {
+                dsyrk_micro_4x8(x, r0, r1, d, mut g_loc, i0, j0)
+                j0 = j0 + 8u64
+            }
+            if j0 < d {
+                for r in r0..r1 {
+                    let off = r * d
+                    for ii in i0..(i0 + 4u64) {
+                        let xi = x[off + ii]
+                        let g_row = ii * d
+                        for jj in j0..d {
+                            g_loc[g_row + jj] = std.f64.fma(xi, x[off + jj], g_loc[g_row + jj])
+                        }
+                    }
+                }
+            }
+            i0 = i0 + 4u64
+        }
+        // Tail rows (d % 4)
+        while i0 < d {
+            for r in r0..r1 {
+                let off = r * d
+                let xi = x[off + i0]
+                let vxi = std.simd.f64x4.splat(xi)
+                let g_row = i0 * d
+                let jj = i0
+                while jj + 4u64 <= d {
+                    let vg = std.simd.f64x4.load_slice(g_loc, g_row + jj)
+                    let vx = std.simd.f64x4.load_slice(x, off + jj)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.fma(vxi, vx, vg), mut g_loc, g_row + jj)
+                    jj = jj + 4u64
+                }
+                while jj < d {
+                    g_loc[g_row + jj] = std.f64.fma(xi, x[off + jj], g_loc[g_row + jj])
+                    jj = jj + 1u64
+                }
+            }
+            i0 = i0 + 1u64
+        }
+        r0 = r1
+    }
+}
+
+// Single-pass parallel fused statistics for ZERO-COPY Ridge / LinearRegression:
+// Returns (centered X^T X [d, d], centered X^T y [d], x_mean [d], y_mean)
+// WITHOUT ever allocating or copying centered X!
+pub fn gram_xtx_y_centered_par(
+    x: [f64], y: [f64], n: u64, d: u64,
+) -> (Matrix, Vec<f64>, Vec<f64>, f64) needs { std.tasks.Tasks } {
+    let w = std.num.max(1u64, std.tasks.Tasks.width())
+    let n_chunks = if w <= 1u64 || n * d * d < 200_000u64 || n < 64u64 { 1u64 } else { w }
+    let rows_per = (n + n_chunks - 1u64) / n_chunks
+    let dd = d * d
+    let slot_sz = dd + 2u64 * d + 1u64
+    let partials: Vec<f64> = Vec.filled<f64>(n_chunks * slot_sz, 0.0f64)
+
+    std.tasks.par_for_chunks_mut(mut partials.items.slice_mut(0u64, n_chunks * slot_sz), slot_sz) { idx, mut slot =>
+        let r0 = idx * rows_per
+        let r1 = std.num.min(r0 + rows_per, n)
+        let sumy_pos = dd + 2u64 * d
+        // Pass 1a: L2-friendly dsyrk on row chunk [r0, r1)
+        dsyrk_rows_chunk(x, d, r0, r1, mut slot[0u64..dd])
+
+        // Pass 1b: fuse column sums & X^T y while chunk is still hot in L3!
+        let sy: f64 = 0.0f64
+        for r in r0..r1 {
+            let off = r * d
+            let yr = y[r]
+            sy = sy + yr
+            let vyr = std.simd.f64x4.splat(yr)
+            let j: u64 = 0u64
+            while j + 4u64 <= d {
+                let vx = std.simd.f64x4.load_slice(x, off + j)
+                let vs = std.simd.f64x4.load_slice(slot, dd + d + j)
+                let vt = std.simd.f64x4.load_slice(slot, dd + j)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(vs, vx), mut slot, dd + d + j)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(vyr, vx, vt), mut slot, dd + j)
+                j = j + 4u64
+            }
+            while j < d {
+                let xj = x[off + j]
+                slot[dd + d + j] = slot[dd + d + j] + xj
+                slot[dd + j] = std.f64.fma(yr, xj, slot[dd + j])
+                j = j + 1u64
+            }
+        }
+        slot[sumy_pos] = sy
+    }
+
+    let g = Matrix.zeros(d, d)
+    let xty: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    let x_mean: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    let y_sum: f64 = 0.0f64
+    let sumy_pos = dd + 2u64 * d
+    for c in 0u64..n_chunks {
+        let base = c * slot_sz
+        for i in 0u64..d {
+            for j in i..d {
+                g.data[i * d + j] = g.data[i * d + j] + partials[base + i * d + j]
+            }
+            xty[i] = xty[i] + partials[base + dd + i]
+            x_mean[i] = x_mean[i] + partials[base + dd + d + i]
+        }
+        y_sum = y_sum + partials[base + sumy_pos]
+    }
+    let nf = n.to_f64()
+    let y_mean = y_sum / nf
+    for i in 0u64..d { x_mean[i] = x_mean[i] / nf }
+    // Algebraic centering: Xc^T Xc = X^T X - n * mu mu^T, Xc^T yc = X^T y - n * y_mean * mu
+    for i in 0u64..d {
+        let n_mui = nf * x_mean[i]
+        xty[i] = xty[i] - n_mui * y_mean
+        for j in i..d {
+            let v = g.data[i * d + j] - n_mui * x_mean[j]
+            g.data[i * d + j] = v
+            g.data[j * d + i] = v
+        }
+    }
+    (g, xty, x_mean, y_mean)
+}
+
+// Single-pass parallel fused statistics for ZERO-COPY PCA:
+// Returns (centered X^T X [d, d], x_mean [d])
+pub fn gram_xtx_centered_par(
+    x: [f64], n: u64, d: u64,
+) -> (Matrix, Vec<f64>) needs { std.tasks.Tasks } {
+    let w = std.num.max(1u64, std.tasks.Tasks.width())
+    let n_chunks = if w <= 1u64 || n * d * d < 200_000u64 || n < 64u64 { 1u64 } else { w }
+    let rows_per = (n + n_chunks - 1u64) / n_chunks
+    let dd = d * d
+    let slot_sz = dd + d
+    let partials: Vec<f64> = Vec.filled<f64>(n_chunks * slot_sz, 0.0f64)
+
+    std.tasks.par_for_chunks_mut(mut partials.items.slice_mut(0u64, n_chunks * slot_sz), slot_sz) { idx, mut slot =>
+        let r0 = idx * rows_per
+        let r1 = std.num.min(r0 + rows_per, n)
+        dsyrk_rows_chunk(x, d, r0, r1, mut slot[0u64..dd])
+        for r in r0..r1 {
+            let off = r * d
+            let j: u64 = 0u64
+            while j + 4u64 <= d {
+                let vx = std.simd.f64x4.load_slice(x, off + j)
+                let vs = std.simd.f64x4.load_slice(slot, dd + j)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(vs, vx), mut slot, dd + j)
+                j = j + 4u64
+            }
+            while j < d {
+                slot[dd + j] = slot[dd + j] + x[off + j]
+                j = j + 1u64
+            }
+        }
+    }
+
+    let g = Matrix.zeros(d, d)
+    let x_mean: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for c in 0u64..n_chunks {
+        let base = c * slot_sz
+        for i in 0u64..d {
+            for j in i..d {
+                g.data[i * d + j] = g.data[i * d + j] + partials[base + i * d + j]
+            }
+            x_mean[i] = x_mean[i] + partials[base + dd + i]
+        }
+    }
+    let nf = n.to_f64()
+    for i in 0u64..d { x_mean[i] = x_mean[i] / nf }
+    for i in 0u64..d {
+        let n_mui = nf * x_mean[i]
+        for j in i..d {
+            let v = g.data[i * d + j] - n_mui * x_mean[j]
+            g.data[i * d + j] = v
+            g.data[j * d + i] = v
+        }
+    }
+    (g, x_mean)
+}
+
+// Parallel zero-copy centered transform: out = (X - mu) @ V  (X: [n, d], V: [d, k], out: [n, k])
+// Uses 4x8 f64x4 register-tiled GEMM and subtracts shift = mu @ V after (zero xc alloc!).
+pub fn pca_transform_par_f64(
+    x: [f64], mu: [f64], comps_t: [f64], n: u64, d: u64, k: u64,
+) -> Matrix needs { std.tasks.Tasks } {
+    let out = Matrix.zeros(n, k)
+    matmul_nn_par_f64(x, comps_t, mut out.slice_mut(), n, d, k)
+    let shift: Vec<f64> = Vec.filled<f64>(k, 0.0f64)
+    for c in 0u64..d {
+        let mc = mu[c]
+        let v_row = comps_t[(c * k)..((c + 1u64) * k)]
+        axpy_f64(mc, v_row, mut shift.items.slice_mut(0u64, k))
+    }
+    let sv = shift.view_of()
+    let w = std.num.max(1u64, std.tasks.Tasks.width())
+    let rows_per = (n + w - 1u64) / w
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(), rows_per * k) { _ci, mut chunk =>
+        let r_cnt = chunk.len() / k
+        for r in 0u64..r_cnt {
+            let off = r * k
+            let j: u64 = 0u64
+            while j + 4u64 <= k {
+                let vo = std.simd.f64x4.load_slice(chunk, off + j)
+                let vs = std.simd.f64x4.load_slice(sv, j)
+                std.simd.f64x4.store_slice(std.simd.f64x4.sub(vo, vs), mut chunk, off + j)
+                j = j + 4u64
+            }
+            while j < k {
+                chunk[off + j] = chunk[off + j] - sv[j]
+                j = j + 1u64
+            }
+        }
+    }
+    out
+}
+
+// ----------------------------------------------------------------------------
+// 2. OpenBLAS-style 6x16 f32x8 Register-Tiled SGEMM (12 accum + 2 B + 1 A = 15 YMM!)
+//    Includes packed panels & parallel NN / TN / NT kernels for blazing MLP-CPU!
+// ----------------------------------------------------------------------------
+priv fn micro_6x16_f32_packed(
+    ap: [f32], a_off: u64,
+    bp: [f32], b_off: u64,
+    mut c: [f32], c_off: u64, ldc: u64,
+    k_len: u64,
+) {
+    let r0 = c_off
+    let r1 = r0 + ldc
+    let r2 = r1 + ldc
+    let r3 = r2 + ldc
+    let r4 = r3 + ldc
+    let r5 = r4 + ldc
+
+    let c00 = std.simd.f32x8.load_slice(c, r0)
+    let c01 = std.simd.f32x8.load_slice(c, r0 + 8u64)
+    let c10 = std.simd.f32x8.load_slice(c, r1)
+    let c11 = std.simd.f32x8.load_slice(c, r1 + 8u64)
+    let c20 = std.simd.f32x8.load_slice(c, r2)
+    let c21 = std.simd.f32x8.load_slice(c, r2 + 8u64)
+    let c30 = std.simd.f32x8.load_slice(c, r3)
+    let c31 = std.simd.f32x8.load_slice(c, r3 + 8u64)
+    let c40 = std.simd.f32x8.load_slice(c, r4)
+    let c41 = std.simd.f32x8.load_slice(c, r4 + 8u64)
+    let c50 = std.simd.f32x8.load_slice(c, r5)
+    let c51 = std.simd.f32x8.load_slice(c, r5 + 8u64)
+
+    let ap_i = a_off
+    let bp_i = b_off
+    for _k in 0u64..k_len {
+        let b0 = std.simd.f32x8.load_slice(bp, bp_i)
+        let b1 = std.simd.f32x8.load_slice(bp, bp_i + 8u64)
+        bp_i = bp_i + 16u64
+
+        let av = std.simd.f32x8.splat(ap[ap_i])
+        c00 = std.simd.f32x8.fma(av, b0, c00)
+        c01 = std.simd.f32x8.fma(av, b1, c01)
+
+        av = std.simd.f32x8.splat(ap[ap_i + 1u64])
+        c10 = std.simd.f32x8.fma(av, b0, c10)
+        c11 = std.simd.f32x8.fma(av, b1, c11)
+
+        av = std.simd.f32x8.splat(ap[ap_i + 2u64])
+        c20 = std.simd.f32x8.fma(av, b0, c20)
+        c21 = std.simd.f32x8.fma(av, b1, c21)
+
+        av = std.simd.f32x8.splat(ap[ap_i + 3u64])
+        c30 = std.simd.f32x8.fma(av, b0, c30)
+        c31 = std.simd.f32x8.fma(av, b1, c31)
+
+        av = std.simd.f32x8.splat(ap[ap_i + 4u64])
+        c40 = std.simd.f32x8.fma(av, b0, c40)
+        c41 = std.simd.f32x8.fma(av, b1, c41)
+
+        av = std.simd.f32x8.splat(ap[ap_i + 5u64])
+        c50 = std.simd.f32x8.fma(av, b0, c50)
+        c51 = std.simd.f32x8.fma(av, b1, c51)
+
+        ap_i = ap_i + 6u64
+    }
+
+    std.simd.f32x8.store_slice(c00, mut c, r0)
+    std.simd.f32x8.store_slice(c01, mut c, r0 + 8u64)
+    std.simd.f32x8.store_slice(c10, mut c, r1)
+    std.simd.f32x8.store_slice(c11, mut c, r1 + 8u64)
+    std.simd.f32x8.store_slice(c20, mut c, r2)
+    std.simd.f32x8.store_slice(c21, mut c, r2 + 8u64)
+    std.simd.f32x8.store_slice(c30, mut c, r3)
+    std.simd.f32x8.store_slice(c31, mut c, r3 + 8u64)
+    std.simd.f32x8.store_slice(c40, mut c, r4)
+    std.simd.f32x8.store_slice(c41, mut c, r4 + 8u64)
+    std.simd.f32x8.store_slice(c50, mut c, r5)
+    std.simd.f32x8.store_slice(c51, mut c, r5 + 8u64)
+}
+
+priv fn pack_b_16_f32(
+    b: [f32], n: u64, k0: u64, k_len: u64, j0: u64, jp: u64, mut bp: [f32], p_off: u64,
+) {
+    for kk in 0u64..k_len {
+        let b_src = (k0 + kk) * n + j0 + jp
+        let b_dst = p_off + kk * 16u64
+        let v0 = std.simd.f32x8.load_slice(b, b_src)
+        let v1 = std.simd.f32x8.load_slice(b, b_src + 8u64)
+        std.simd.f32x8.store_slice(v0, mut bp, b_dst)
+        std.simd.f32x8.store_slice(v1, mut bp, b_dst + 8u64)
+    }
+}
+
+// Fast packed 6x16 SGEMM for NN (C = A @ B, A: [m, k], B: [k, n]) on rows [r0, r1)
+priv fn sgemm_nn_packed_rows(
+    a: [f32], b: [f32], mut c_chunk: [f32],
+    r0: u64, r1: u64, k_dim: u64, n: u64,
+) {
+    zero_f32(mut c_chunk)
+    let kc: u64 = 128u64
+    let nc: u64 = 128u64
+    let ap: Vec<f32> = Vec.filled<f32>(6u64 * kc, 0.0f32)
+    let bp: Vec<f32> = Vec.filled<f32>(nc * kc, 0.0f32)
+
+    let k0: u64 = 0u64
+    while k0 < k_dim {
+        let k1 = std.num.min(k0 + kc, k_dim)
+        let k_len = k1 - k0
+        let j0: u64 = 0u64
+        while j0 < n {
+            let j1 = std.num.min(j0 + nc, n)
+            let j_len = j1 - j0
+            // Pack B[k0:k1, j0:j1] into 16-wide contiguous micro-panels
+            let jp: u64 = 0u64
+            while jp + 16u64 <= j_len {
+                pack_b_16_f32(b, n, k0, k_len, j0, jp, mut bp.items.slice_mut(0u64, nc * kc), jp * k_len)
+                jp = jp + 16u64
+            }
+            // Sweep rows of A in 6-row micro-panels
+            let i = r0
+            while i + 6u64 <= r1 {
+                // Pack 6 rows of A[i..i+6, k0..k1] transposed (stride 6)
+                for kk in 0u64..k_len {
+                    let dst = kk * 6u64
+                    let col = k0 + kk
+                    ap[dst] = a[i * k_dim + col]
+                    ap[dst + 1u64] = a[(i + 1u64) * k_dim + col]
+                    ap[dst + 2u64] = a[(i + 2u64) * k_dim + col]
+                    ap[dst + 3u64] = a[(i + 3u64) * k_dim + col]
+                    ap[dst + 4u64] = a[(i + 4u64) * k_dim + col]
+                    ap[dst + 5u64] = a[(i + 5u64) * k_dim + col]
+                }
+                let j_rel: u64 = 0u64
+                while j_rel + 16u64 <= j_len {
+                    micro_6x16_f32_packed(
+                        ap.view_of(), 0u64,
+                        bp.view_of(), j_rel * k_len,
+                        mut c_chunk, (i - r0) * n + j0 + j_rel, n,
+                        k_len,
+                    )
+                    j_rel = j_rel + 16u64
+                }
+                // Tail columns
+                for jr in (j0 + j_rel)..j1 {
+                    for rr in 0u64..6u64 {
+                        let ci = (i - r0 + rr) * n + jr
+                        let acc = c_chunk[ci]
+                        for kk in 0u64..k_len {
+                            acc = std.f32.fma(ap[kk * 6u64 + rr], b[(k0 + kk) * n + jr], acc)
+                        }
+                        c_chunk[ci] = acc
+                    }
+                }
+                i = i + 6u64
+            }
+            // Tail rows (< 6)
+            while i < r1 {
+                let c_row = (i - r0) * n
+                let a_row = i * k_dim
+                for kk in k0..k1 {
+                    let av = std.simd.f32x8.splat(a[a_row + kk])
+                    let b_row = kk * n
+                    let j = j0
+                    while j + 8u64 <= j1 {
+                        let vb = std.simd.f32x8.load_slice(b, b_row + j)
+                        let vc = std.simd.f32x8.load_slice(c_chunk, c_row + j)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(av, vb, vc), mut c_chunk, c_row + j)
+                        j = j + 8u64
+                    }
+                    while j < j1 {
+                        c_chunk[c_row + j] = std.f32.fma(a[a_row + kk], b[b_row + j], c_chunk[c_row + j])
+                        j = j + 1u64
+                    }
+                }
+                i = i + 1u64
+            }
+            j0 = j1
+        }
+        k0 = k1
+    }
+}
+
+// Zero-alloc single-threaded packed 6x16 SGEMM (reuses caller-owned ap/bp scratch!)
+pub fn sgemm_nn_packed_scratch(
+    a: [f32], b: [f32], mut c: [f32], m: u64, k_dim: u64, n: u64,
+    mut ap: [f32], mut bp: [f32],
+) {
+    zero_f32(mut c)
+    let kc: u64 = 128u64
+    let nc: u64 = 128u64
+    let k0: u64 = 0u64
+    while k0 < k_dim {
+        let k1 = std.num.min(k0 + kc, k_dim)
+        let k_len = k1 - k0
+        let j0: u64 = 0u64
+        while j0 < n {
+            let j1 = std.num.min(j0 + nc, n)
+            let j_len = j1 - j0
+            let jp: u64 = 0u64
+            while jp + 16u64 <= j_len {
+                pack_b_16_f32(b, n, k0, k_len, j0, jp, mut bp, jp * k_len)
+                jp = jp + 16u64
+            }
+            let i: u64 = 0u64
+            while i + 6u64 <= m {
+                for kk in 0u64..k_len {
+                    let dst = kk * 6u64
+                    let col = k0 + kk
+                    ap[dst] = a[i * k_dim + col]
+                    ap[dst + 1u64] = a[(i + 1u64) * k_dim + col]
+                    ap[dst + 2u64] = a[(i + 2u64) * k_dim + col]
+                    ap[dst + 3u64] = a[(i + 3u64) * k_dim + col]
+                    ap[dst + 4u64] = a[(i + 4u64) * k_dim + col]
+                    ap[dst + 5u64] = a[(i + 5u64) * k_dim + col]
+                }
+                let j_rel: u64 = 0u64
+                while j_rel + 16u64 <= j_len {
+                    micro_6x16_f32_packed(ap, 0u64, bp, j_rel * k_len, mut c, i * n + j0 + j_rel, n, k_len)
+                    j_rel = j_rel + 16u64
+                }
+                for jr in (j0 + j_rel)..j1 {
+                    for rr in 0u64..6u64 {
+                        let ci = (i + rr) * n + jr
+                        let acc = c[ci]
+                        for kk in 0u64..k_len { acc = std.f32.fma(ap[kk * 6u64 + rr], b[(k0 + kk) * n + jr], acc) }
+                        c[ci] = acc
+                    }
+                }
+                i = i + 6u64
+            }
+            while i < m {
+                let c_row = i * n
+                let a_row = i * k_dim
+                for kk in k0..k1 {
+                    let av = std.simd.f32x8.splat(a[a_row + kk])
+                    let b_row = kk * n
+                    let j = j0
+                    while j + 8u64 <= j1 {
+                        let vb = std.simd.f32x8.load_slice(b, b_row + j)
+                        let vc = std.simd.f32x8.load_slice(c, c_row + j)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(av, vb, vc), mut c, c_row + j)
+                        j = j + 8u64
+                    }
+                    while j < j1 { c[c_row + j] = std.f32.fma(a[a_row + kk], b[b_row + j], c[c_row + j]); j = j + 1u64 }
+                }
+                i = i + 1u64
+            }
+            j0 = j1
+        }
+        k0 = k1
+    }
+}
+
+pub fn sgemm_tn_packed_scratch(
+    a: [f32], b: [f32], mut c: [f32], m: u64, k_dim: u64, n: u64,
+    mut ap: [f32], mut bp: [f32],
+) {
+    zero_f32(mut c)
+    let kc: u64 = 128u64
+    let nc: u64 = 128u64
+    let k0: u64 = 0u64
+    while k0 < k_dim {
+        let k1 = std.num.min(k0 + kc, k_dim)
+        let k_len = k1 - k0
+        let j0: u64 = 0u64
+        while j0 < n {
+            let j1 = std.num.min(j0 + nc, n)
+            let j_len = j1 - j0
+            let jp: u64 = 0u64
+            while jp + 16u64 <= j_len {
+                pack_b_16_f32(b, n, k0, k_len, j0, jp, mut bp, jp * k_len)
+                jp = jp + 16u64
+            }
+            let i: u64 = 0u64
+            while i + 6u64 <= m {
+                for kk in 0u64..k_len {
+                    let a_src = (k0 + kk) * m + i
+                    let dst = kk * 6u64
+                    ap[dst] = a[a_src]
+                    ap[dst + 1u64] = a[a_src + 1u64]
+                    ap[dst + 2u64] = a[a_src + 2u64]
+                    ap[dst + 3u64] = a[a_src + 3u64]
+                    ap[dst + 4u64] = a[a_src + 4u64]
+                    ap[dst + 5u64] = a[a_src + 5u64]
+                }
+                let j_rel: u64 = 0u64
+                while j_rel + 16u64 <= j_len {
+                    micro_6x16_f32_packed(ap, 0u64, bp, j_rel * k_len, mut c, i * n + j0 + j_rel, n, k_len)
+                    j_rel = j_rel + 16u64
+                }
+                for jr in (j0 + j_rel)..j1 {
+                    for rr in 0u64..6u64 {
+                        let ci = (i + rr) * n + jr
+                        let acc = c[ci]
+                        for kk in 0u64..k_len { acc = std.f32.fma(ap[kk * 6u64 + rr], b[(k0 + kk) * n + jr], acc) }
+                        c[ci] = acc
+                    }
+                }
+                i = i + 6u64
+            }
+            while i < m {
+                let c_row = i * n
+                for kk in k0..k1 {
+                    let av = std.simd.f32x8.splat(a[kk * m + i])
+                    let b_row = kk * n
+                    let j = j0
+                    while j + 8u64 <= j1 {
+                        let vb = std.simd.f32x8.load_slice(b, b_row + j)
+                        let vc = std.simd.f32x8.load_slice(c, c_row + j)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(av, vb, vc), mut c, c_row + j)
+                        j = j + 8u64
+                    }
+                    while j < j1 { c[c_row + j] = std.f32.fma(a[kk * m + i], b[b_row + j], c[c_row + j]); j = j + 1u64 }
+                }
+                i = i + 1u64
+            }
+            j0 = j1
+        }
+        k0 = k1
+    }
+}
+
+pub fn sgemm_nt_packed_scratch(
+    a: [f32], b: [f32], mut c: [f32], m: u64, k_dim: u64, n: u64,
+    mut ap: [f32], mut bp: [f32],
+) {
+    zero_f32(mut c)
+    let kc: u64 = 128u64
+    let nc: u64 = 128u64
+    let k0: u64 = 0u64
+    while k0 < k_dim {
+        let k1 = std.num.min(k0 + kc, k_dim)
+        let k_len = k1 - k0
+        let j0: u64 = 0u64
+        while j0 < n {
+            let j1 = std.num.min(j0 + nc, n)
+            let j_len = j1 - j0
+            let jp: u64 = 0u64
+            while jp + 16u64 <= j_len {
+                let p_off = jp * k_len
+                for kk in 0u64..k_len {
+                    let b_dst = p_off + kk * 16u64
+                    let col = k0 + kk
+                    for jj in 0u64..16u64 { bp[b_dst + jj] = b[(j0 + jp + jj) * k_dim + col] }
+                }
+                jp = jp + 16u64
+            }
+            let i: u64 = 0u64
+            while i + 6u64 <= m {
+                for kk in 0u64..k_len {
+                    let dst = kk * 6u64
+                    let col = k0 + kk
+                    ap[dst] = a[i * k_dim + col]
+                    ap[dst + 1u64] = a[(i + 1u64) * k_dim + col]
+                    ap[dst + 2u64] = a[(i + 2u64) * k_dim + col]
+                    ap[dst + 3u64] = a[(i + 3u64) * k_dim + col]
+                    ap[dst + 4u64] = a[(i + 4u64) * k_dim + col]
+                    ap[dst + 5u64] = a[(i + 5u64) * k_dim + col]
+                }
+                let j_rel: u64 = 0u64
+                while j_rel + 16u64 <= j_len {
+                    micro_6x16_f32_packed(ap, 0u64, bp, j_rel * k_len, mut c, i * n + j0 + j_rel, n, k_len)
+                    j_rel = j_rel + 16u64
+                }
+                for jr in (j0 + j_rel)..j1 {
+                    for rr in 0u64..6u64 {
+                        let ci = (i + rr) * n + jr
+                        let acc = c[ci]
+                        for kk in 0u64..k_len { acc = std.f32.fma(ap[kk * 6u64 + rr], b[jr * k_dim + k0 + kk], acc) }
+                        c[ci] = acc
+                    }
+                }
+                i = i + 6u64
+            }
+            while i < m {
+                let a_row = a[(i * k_dim)..((i + 1u64) * k_dim)]
+                let c_row = i * n
+                for j in j0..j1 {
+                    let b_row = b[(j * k_dim)..((j + 1u64) * k_dim)]
+                    c[c_row + j] = c[c_row + j] + dot_f32(a_row[k0..k1], b_row[k0..k1])
+                }
+                i = i + 1u64
+            }
+            j0 = j1
+        }
+        k0 = k1
+    }
+}
+
+pub fn sgemm_nn_packed_par(
+    a: [f32], b: [f32], mut c: [f32], m: u64, k_dim: u64, n: u64,
+) needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || m * k_dim * n < 2_500_000u64 || m < 24u64 {
+        sgemm_nn_packed_rows(a, b, mut c, 0u64, m, k_dim, n)
+        return
+    }
+    let rows_per = ((m + w - 1u64) / w + 5u64) / 6u64 * 6u64
+    std.tasks.par_for_chunks_mut(mut c, rows_per * n) { idx, mut chunk =>
+        let r0 = idx * rows_per
+        let r1 = r0 + chunk.len() / n
+        sgemm_nn_packed_rows(a, b, mut chunk, r0, r1, k_dim, n)
+    }
+}
+
+// Fast packed 6x16 SGEMM for TN (C = A^T @ B, A: [k, m], B: [k, n], C: [m, n])
+// A is ALREADY transposed-stride relative to C rows! Zero A-packing needed!
+priv fn sgemm_tn_packed_rows(
+    a: [f32], b: [f32], mut c_chunk: [f32],
+    r0: u64, r1: u64, k_dim: u64, m: u64, n: u64,
+) {
+    zero_f32(mut c_chunk)
+    let kc: u64 = 128u64
+    let nc: u64 = 128u64
+    let ap: Vec<f32> = Vec.filled<f32>(6u64 * kc, 0.0f32)
+    let bp: Vec<f32> = Vec.filled<f32>(nc * kc, 0.0f32)
+
+    let k0: u64 = 0u64
+    while k0 < k_dim {
+        let k1 = std.num.min(k0 + kc, k_dim)
+        let k_len = k1 - k0
+        let j0: u64 = 0u64
+        while j0 < n {
+            let j1 = std.num.min(j0 + nc, n)
+            let j_len = j1 - j0
+            let jp: u64 = 0u64
+            while jp + 16u64 <= j_len {
+                pack_b_16_f32(b, n, k0, k_len, j0, jp, mut bp.items.slice_mut(0u64, nc * kc), jp * k_len)
+                jp = jp + 16u64
+            }
+            let i = r0
+            while i + 6u64 <= r1 {
+                for kk in 0u64..k_len {
+                    let a_src = (k0 + kk) * m + i
+                    let dst = kk * 6u64
+                    ap[dst] = a[a_src]
+                    ap[dst + 1u64] = a[a_src + 1u64]
+                    ap[dst + 2u64] = a[a_src + 2u64]
+                    ap[dst + 3u64] = a[a_src + 3u64]
+                    ap[dst + 4u64] = a[a_src + 4u64]
+                    ap[dst + 5u64] = a[a_src + 5u64]
+                }
+                let j_rel: u64 = 0u64
+                while j_rel + 16u64 <= j_len {
+                    micro_6x16_f32_packed(
+                        ap.view_of(), 0u64,
+                        bp.view_of(), j_rel * k_len,
+                        mut c_chunk, (i - r0) * n + j0 + j_rel, n,
+                        k_len,
+                    )
+                    j_rel = j_rel + 16u64
+                }
+                for jr in (j0 + j_rel)..j1 {
+                    for rr in 0u64..6u64 {
+                        let ci = (i - r0 + rr) * n + jr
+                        let acc = c_chunk[ci]
+                        for kk in 0u64..k_len {
+                            acc = std.f32.fma(ap[kk * 6u64 + rr], b[(k0 + kk) * n + jr], acc)
+                        }
+                        c_chunk[ci] = acc
+                    }
+                }
+                i = i + 6u64
+            }
+            while i < r1 {
+                let c_row = (i - r0) * n
+                for kk in k0..k1 {
+                    let av = std.simd.f32x8.splat(a[kk * m + i])
+                    let b_row = kk * n
+                    let j = j0
+                    while j + 8u64 <= j1 {
+                        let vb = std.simd.f32x8.load_slice(b, b_row + j)
+                        let vc = std.simd.f32x8.load_slice(c_chunk, c_row + j)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(av, vb, vc), mut c_chunk, c_row + j)
+                        j = j + 8u64
+                    }
+                    while j < j1 {
+                        c_chunk[c_row + j] = std.f32.fma(a[kk * m + i], b[b_row + j], c_chunk[c_row + j])
+                        j = j + 1u64
+                    }
+                }
+                i = i + 1u64
+            }
+            j0 = j1
+        }
+        k0 = k1
+    }
+}
+
+pub fn sgemm_tn_packed_par(
+    a: [f32], b: [f32], mut c: [f32], m: u64, k_dim: u64, n: u64,
+) needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || m * k_dim * n < 500_000u64 || m < 24u64 {
+        sgemm_tn_packed_rows(a, b, mut c, 0u64, m, k_dim, m, n)
+        return
+    }
+    let rows_per = ((m + w - 1u64) / w + 5u64) / 6u64 * 6u64
+    std.tasks.par_for_chunks_mut(mut c, rows_per * n) { idx, mut chunk =>
+        let r0 = idx * rows_per
+        let r1 = r0 + chunk.len() / n
+        sgemm_tn_packed_rows(a, b, mut chunk, r0, r1, k_dim, m, n)
+    }
+}
+
+// Fast packed 6x16 SGEMM for NT (C = A @ B^T, A: [m, k], B: [n, k], C: [m, n])
+priv fn sgemm_nt_packed_rows(
+    a: [f32], b: [f32], mut c_chunk: [f32],
+    r0: u64, r1: u64, k_dim: u64, n: u64,
+) {
+    zero_f32(mut c_chunk)
+    let kc: u64 = 128u64
+    let nc: u64 = 128u64
+    let ap: Vec<f32> = Vec.filled<f32>(6u64 * kc, 0.0f32)
+    let bp: Vec<f32> = Vec.filled<f32>(nc * kc, 0.0f32)
+
+    let k0: u64 = 0u64
+    while k0 < k_dim {
+        let k1 = std.num.min(k0 + kc, k_dim)
+        let k_len = k1 - k0
+        let j0: u64 = 0u64
+        while j0 < n {
+            let j1 = std.num.min(j0 + nc, n)
+            let j_len = j1 - j0
+            let jp: u64 = 0u64
+            while jp + 16u64 <= j_len {
+                let p_off = jp * k_len
+                for kk in 0u64..k_len {
+                    let b_dst = p_off + kk * 16u64
+                    let col = k0 + kk
+                    for jj in 0u64..16u64 {
+                        bp[b_dst + jj] = b[(j0 + jp + jj) * k_dim + col]
+                    }
+                }
+                jp = jp + 16u64
+            }
+            let i = r0
+            while i + 6u64 <= r1 {
+                for kk in 0u64..k_len {
+                    let dst = kk * 6u64
+                    let col = k0 + kk
+                    ap[dst] = a[i * k_dim + col]
+                    ap[dst + 1u64] = a[(i + 1u64) * k_dim + col]
+                    ap[dst + 2u64] = a[(i + 2u64) * k_dim + col]
+                    ap[dst + 3u64] = a[(i + 3u64) * k_dim + col]
+                    ap[dst + 4u64] = a[(i + 4u64) * k_dim + col]
+                    ap[dst + 5u64] = a[(i + 5u64) * k_dim + col]
+                }
+                let j_rel: u64 = 0u64
+                while j_rel + 16u64 <= j_len {
+                    micro_6x16_f32_packed(
+                        ap.view_of(), 0u64,
+                        bp.view_of(), j_rel * k_len,
+                        mut c_chunk, (i - r0) * n + j0 + j_rel, n,
+                        k_len,
+                    )
+                    j_rel = j_rel + 16u64
+                }
+                for jr in (j0 + j_rel)..j1 {
+                    for rr in 0u64..6u64 {
+                        let ci = (i - r0 + rr) * n + jr
+                        let acc = c_chunk[ci]
+                        for kk in 0u64..k_len {
+                            acc = std.f32.fma(ap[kk * 6u64 + rr], b[jr * k_dim + k0 + kk], acc)
+                        }
+                        c_chunk[ci] = acc
+                    }
+                }
+                i = i + 6u64
+            }
+            while i < r1 {
+                let a_row = a[(i * k_dim)..((i + 1u64) * k_dim)]
+                let c_row = (i - r0) * n
+                for j in j0..j1 {
+                    let b_row = b[(j * k_dim)..((j + 1u64) * k_dim)]
+                    c_chunk[c_row + j] = c_chunk[c_row + j] + dot_f32(a_row[k0..k1], b_row[k0..k1])
+                }
+                i = i + 1u64
+            }
+            j0 = j1
+        }
+        k0 = k1
+    }
+}
+
+pub fn sgemm_nt_packed_par(
+    a: [f32], b: [f32], mut c: [f32], m: u64, k_dim: u64, n: u64,
+) needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || m * k_dim * n < 500_000u64 || m < 24u64 {
+        sgemm_nt_packed_rows(a, b, mut c, 0u64, m, k_dim, n)
+        return
+    }
+    let rows_per = ((m + w - 1u64) / w + 5u64) / 6u64 * 6u64
+    std.tasks.par_for_chunks_mut(mut c, rows_per * n) { idx, mut chunk =>
+        let r0 = idx * rows_per
+        let r1 = r0 + chunk.len() / n
+        sgemm_nt_packed_rows(a, b, mut chunk, r0, r1, k_dim, n)
+    }
+}

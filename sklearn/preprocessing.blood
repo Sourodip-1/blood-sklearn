@@ -1,0 +1,869 @@
+namespace sklearn
+
+// ============================================================================
+// StandardScaler
+// ============================================================================
+pub struct StandardScaler {
+    pub mean: Vec<f64>,
+    pub scale: Vec<f64>,
+    pub n_features: u64,
+    pub with_mean: bool,
+    pub with_std: bool,
+}
+
+pub fn StandardScaler.new() -> StandardScaler {
+    StandardScaler {
+        mean: Vec.new<f64>(),
+        scale: Vec.new<f64>(),
+        n_features: 0u64,
+        with_mean: true,
+        with_std: true,
+    }
+}
+
+pub fn StandardScaler.fit(mut est: StandardScaler, x: Matrix) {
+    let n = x.rows
+    let d = x.cols
+    let nf = n.to_f64()
+    est.n_features = d
+    let mu: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    let sc: Vec<f64> = Vec.filled<f64>(d, 1.0f64)
+    for r in 0u64..n {
+        let off = r * d
+        for c in 0u64..d {
+            mu[c] = mu[c] + x.data[off + c]
+        }
+    }
+    for c in 0u64..d {
+        mu[c] = mu[c] / nf
+    }
+    if est.with_std {
+        let var_v: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+        for r in 0u64..n {
+            let off = r * d
+            for c in 0u64..d {
+                let diff = x.data[off + c] - mu[c]
+                var_v[c] = std.f64.fma(diff, diff, var_v[c])
+            }
+        }
+        for c in 0u64..d {
+            let s = std.f64.sqrt(var_v[c] / nf)
+            sc[c] = if s > 1e-12f64 { s } else { 1.0f64 }
+        }
+    }
+    est.mean = mu
+    est.scale = sc
+}
+
+pub fn StandardScaler.transform(est: StandardScaler, x: Matrix) -> Matrix {
+    let n = x.rows
+    let d = x.cols
+    assert d == est.n_features
+    let out = Matrix.zeros(n, d)
+    for r in 0u64..n {
+        let off = r * d
+        for c in 0u64..d {
+            let v = if est.with_mean { x.data[off + c] - est.mean[c] } else { x.data[off + c] }
+            out.data[off + c] = if est.with_std { v / est.scale[c] } else { v }
+        }
+    }
+    out
+}
+
+pub fn StandardScaler.inverse_transform(est: StandardScaler, x: Matrix) -> Matrix {
+    let n = x.rows
+    let d = x.cols
+    assert d == est.n_features
+    let out = Matrix.zeros(n, d)
+    for r in 0u64..n {
+        let off = r * d
+        for c in 0u64..d {
+            let v = if est.with_std { x.data[off + c] * est.scale[c] } else { x.data[off + c] }
+            out.data[off + c] = if est.with_mean { v + est.mean[c] } else { v }
+        }
+    }
+    out
+}
+
+pub fn StandardScaler.fit_transform(mut est: StandardScaler, x: Matrix) -> Matrix {
+    est.fit(x)
+    est.transform(x)
+}
+
+// ============================================================================
+// MinMaxScaler
+// ============================================================================
+pub struct MinMaxScaler {
+    pub data_min: Vec<f64>,
+    pub data_max: Vec<f64>,
+    pub range_lo: f64,
+    pub range_hi: f64,
+    pub n_features: u64,
+}
+
+pub fn MinMaxScaler.new(lo: f64, hi: f64) -> MinMaxScaler {
+    MinMaxScaler {
+        data_min: Vec.new<f64>(),
+        data_max: Vec.new<f64>(),
+        range_lo: lo,
+        range_hi: hi,
+        n_features: 0u64,
+    }
+}
+
+pub fn MinMaxScaler.fit(mut est: MinMaxScaler, x: Matrix) {
+    let n = x.rows
+    let d = x.cols
+    est.n_features = d
+    let mn: Vec<f64> = Vec.filled<f64>(d, std.f64.INFINITY)
+    let mx: Vec<f64> = Vec.filled<f64>(d, std.f64.NEG_INFINITY)
+    for r in 0u64..n {
+        let off = r * d
+        for c in 0u64..d {
+            let v = x.data[off + c]
+            if v < mn[c] { mn[c] = v }
+            if v > mx[c] { mx[c] = v }
+        }
+    }
+    est.data_min = mn
+    est.data_max = mx
+}
+
+pub fn MinMaxScaler.transform(est: MinMaxScaler, x: Matrix) -> Matrix {
+    let n = x.rows
+    let d = x.cols
+    let out = Matrix.zeros(n, d)
+    let span = est.range_hi - est.range_lo
+    for r in 0u64..n {
+        let off = r * d
+        for c in 0u64..d {
+            let dr = est.data_max[c] - est.data_min[c]
+            let s = if dr > 1e-12f64 { dr } else { 1.0f64 }
+            out.data[off + c] = est.range_lo + (x.data[off + c] - est.data_min[c]) / s * span
+        }
+    }
+    out
+}
+
+pub fn MinMaxScaler.fit_transform(mut est: MinMaxScaler, x: Matrix) -> Matrix {
+    est.fit(x)
+    est.transform(x)
+}
+
+// ============================================================================
+// RobustScaler (median & IQR)
+// ============================================================================
+pub struct RobustScaler {
+    pub center: Vec<f64>,
+    pub scale: Vec<f64>,
+    pub n_features: u64,
+}
+
+pub fn RobustScaler.new() -> RobustScaler {
+    RobustScaler { center: Vec.new<f64>(), scale: Vec.new<f64>(), n_features: 0u64 }
+}
+
+pub fn RobustScaler.fit(mut est: RobustScaler, x: Matrix) {
+    let n = x.rows
+    let d = x.cols
+    est.n_features = d
+    let ctr: Vec<f64> = Vec.with_capacity<f64>(d)
+    let sc: Vec<f64> = Vec.with_capacity<f64>(d)
+    let col: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    for c in 0u64..d {
+        for r in 0u64..n {
+            col[r] = x.data[r * d + c]
+        }
+        sort_f64(mut col.items.slice_mut(0u64, n))
+        let q25 = quantile_sorted(col.view_of(), 0.25f64)
+        let q50 = quantile_sorted(col.view_of(), 0.50f64)
+        let q75 = quantile_sorted(col.view_of(), 0.75f64)
+        let iqr = q75 - q25
+        ctr.push(q50)
+        sc.push(if iqr > 1e-12f64 { iqr } else { 1.0f64 })
+    }
+    est.center = ctr
+    est.scale = sc
+}
+
+pub fn RobustScaler.transform(est: RobustScaler, x: Matrix) -> Matrix {
+    let out = Matrix.zeros(x.rows, x.cols)
+    let d = x.cols
+    for r in 0u64..x.rows {
+        let off = r * d
+        for c in 0u64..d {
+            out.data[off + c] = (x.data[off + c] - est.center[c]) / est.scale[c]
+        }
+    }
+    out
+}
+
+pub fn RobustScaler.fit_transform(mut est: RobustScaler, x: Matrix) -> Matrix {
+    est.fit(x)
+    est.transform(x)
+}
+
+// ============================================================================
+// MaxAbsScaler, Normalizer, Binarizer
+// ============================================================================
+pub struct MaxAbsScaler {
+    pub max_abs: Vec<f64>,
+    pub n_features: u64,
+}
+
+pub fn MaxAbsScaler.new() -> MaxAbsScaler {
+    MaxAbsScaler { max_abs: Vec.new<f64>(), n_features: 0u64 }
+}
+
+pub fn MaxAbsScaler.fit(mut est: MaxAbsScaler, x: Matrix) {
+    let d = x.cols
+    est.n_features = d
+    let ma: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for r in 0u64..x.rows {
+        let off = r * d
+        for c in 0u64..d {
+            let v = std.f64.abs(x.data[off + c])
+            if v > ma[c] { ma[c] = v }
+        }
+    }
+    for c in 0u64..d {
+        if ma[c] < 1e-12f64 { ma[c] = 1.0f64 }
+    }
+    est.max_abs = ma
+}
+
+pub fn MaxAbsScaler.transform(est: MaxAbsScaler, x: Matrix) -> Matrix {
+    let out = Matrix.zeros(x.rows, x.cols)
+    let d = x.cols
+    for r in 0u64..x.rows {
+        let off = r * d
+        for c in 0u64..d {
+            out.data[off + c] = x.data[off + c] / est.max_abs[c]
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub enum NormKind {
+    L1,
+    L2,
+    Max,
+}
+
+pub fn normalize_rows(x: Matrix, norm: NormKind) -> Matrix {
+    let out = Matrix.zeros(x.rows, x.cols)
+    let d = x.cols
+    for r in 0u64..x.rows {
+        let off = r * d
+        let row = x.row(r)
+        let nrm: f64 = match norm {
+            .L1 => {
+                let s: f64 = 0.0f64
+                for c in 0u64..d { s = s + std.f64.abs(row[c]) }
+                s
+            }
+            .L2 => std.f64.sqrt(dot_f64(row, row)),
+            .Max => {
+                let m: f64 = 0.0f64
+                for c in 0u64..d {
+                    let a = std.f64.abs(row[c])
+                    if a > m { m = a }
+                }
+                m
+            }
+        }
+        let inv = if nrm > 1e-12f64 { 1.0f64 / nrm } else { 0.0f64 }
+        for c in 0u64..d {
+            out.data[off + c] = row[c] * inv
+        }
+    }
+    out
+}
+
+pub fn binarize(x: Matrix, threshold: f64) -> Matrix {
+    let n = x.rows * x.cols
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        out.push(if x.data[i] > threshold { 1.0f64 } else { 0.0f64 })
+    }
+    Matrix { data: out, rows: x.rows, cols: x.cols }
+}
+
+// ============================================================================
+// LabelEncoder, OneHotEncoder, OrdinalEncoder
+// ============================================================================
+pub struct LabelEncoder {
+    pub classes: Vec<str>,
+    priv lookup: Map<str, u64>,
+}
+
+pub fn LabelEncoder.new() -> LabelEncoder {
+    LabelEncoder { classes: Vec.new<str>(), lookup: Map.new<str, u64>() }
+}
+
+pub fn LabelEncoder.fit(mut est: LabelEncoder, labels: [str]) {
+    let s: Set<str> = Set.new<str>()
+    let uniq: Vec<str> = Vec.new<str>()
+    for i in 0u64..labels.len() {
+        if s.insert(labels[i].clone()) {
+            uniq.push(labels[i].clone())
+        }
+    }
+    uniq.sort()
+    let m: Map<str, u64> = Map.new<str, u64>()
+    for i in 0u64..uniq.len() {
+        m.insert(uniq[i].clone(), i)
+    }
+    est.classes = uniq
+    est.lookup = m
+}
+
+pub fn LabelEncoder.transform(est: LabelEncoder, labels: [str]) -> Vec<u64> fails { SklearnError } {
+    let out: Vec<u64> = Vec.with_capacity<u64>(labels.len())
+    for i in 0u64..labels.len() {
+        let .Some(id) = est.lookup.lookup(labels[i]) else {
+            fail sk_err("Unseen label in LabelEncoder: ${labels[i]}")
+        }
+        out.push(id)
+    }
+    out
+}
+
+pub fn LabelEncoder.fit_transform(mut est: LabelEncoder, labels: [str]) -> Vec<u64> fails { SklearnError } {
+    est.fit(labels)
+    est.transform(labels)?
+}
+
+pub fn one_hot_encode_u64(y: [u64], n_classes: u64) -> Matrix {
+    let n = y.len()
+    let out = Matrix.zeros(n, n_classes)
+    for i in 0u64..n {
+        if y[i] < n_classes {
+            out.data[i * n_classes + y[i]] = 1.0f64
+        }
+    }
+    out
+}
+
+pub struct OneHotEncoder {
+    pub categories: Vec<Vec<i64>>,
+    pub offsets: Vec<u64>,
+    pub total_cols: u64,
+}
+
+pub fn OneHotEncoder.new() -> OneHotEncoder {
+    OneHotEncoder { categories: Vec.new<Vec<i64>>(), offsets: Vec.new<u64>(), total_cols: 0u64 }
+}
+
+pub fn OneHotEncoder.fit(mut est: OneHotEncoder, x: Matrix) {
+    let d = x.cols
+    let cats: Vec<Vec<i64>> = Vec.new<Vec<i64>>()
+    let offs: Vec<u64> = Vec.with_capacity<u64>(d)
+    let total: u64 = 0u64
+    for c in 0u64..d {
+        let seen: Set<i64> = Set.new<i64>()
+        let col_cats: Vec<i64> = Vec.new<i64>()
+        for r in 0u64..x.rows {
+            let v = std.f64.round(x.data[r * d + c]).to_i64()
+            if seen.insert(v) {
+                col_cats.push(v)
+            }
+        }
+        col_cats.sort()
+        offs.push(total)
+        total = total + col_cats.len()
+        cats.push(col_cats)
+    }
+    est.categories = cats
+    est.offsets = offs
+    est.total_cols = total
+}
+
+pub fn OneHotEncoder.transform(est: OneHotEncoder, x: Matrix) -> Matrix {
+    let out = Matrix.zeros(x.rows, est.total_cols)
+    let d = x.cols
+    for r in 0u64..x.rows {
+        for c in 0u64..d {
+            let v = std.f64.round(x.data[r * d + c]).to_i64()
+            let cats = est.categories[c].view_of()
+            for j in 0u64..cats.len() {
+                if cats[j] == v {
+                    out.data[r * est.total_cols + est.offsets[c] + j] = 1.0f64
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn ordinal_encode(x: Matrix) -> Matrix {
+    let n = x.rows
+    let d = x.cols
+    let out = Matrix.zeros(n, d)
+    for c in 0u64..d {
+        let seen: Set<i64> = Set.new<i64>()
+        let uniq: Vec<i64> = Vec.new<i64>()
+        for r in 0u64..n {
+            let v = std.f64.round(x.data[r * d + c]).to_i64()
+            if seen.insert(v) { uniq.push(v) }
+        }
+        uniq.sort()
+        let lut: Map<i64, f64> = Map.new<i64, f64>()
+        for j in 0u64..uniq.len() {
+            lut.insert(uniq[j], j.to_f64())
+        }
+        for r in 0u64..n {
+            let v = std.f64.round(x.data[r * d + c]).to_i64()
+            out.data[r * d + c] = lut.lookup(v) ?? 0.0f64
+        }
+    }
+    out
+}
+
+// ============================================================================
+// PolynomialFeatures (degree 1 or 2, optional interaction_only & include_bias)
+// ============================================================================
+pub struct PolynomialFeatures {
+    pub degree: u64,
+    pub interaction_only: bool,
+    pub include_bias: bool,
+    pub n_input_features: u64,
+    pub n_output_features: u64,
+}
+
+pub fn PolynomialFeatures.new(degree: u64, interaction_only: bool, include_bias: bool) -> PolynomialFeatures {
+    PolynomialFeatures {
+        degree,
+        interaction_only,
+        include_bias,
+        n_input_features: 0u64,
+        n_output_features: 0u64,
+    }
+}
+
+pub fn PolynomialFeatures.fit_transform(mut est: PolynomialFeatures, x: Matrix) -> Matrix {
+    let n = x.rows
+    let d = x.cols
+    est.n_input_features = d
+    let n_out: u64 = if est.include_bias { 1u64 } else { 0u64 }
+    n_out = n_out + d
+    if est.degree >= 2u64 {
+        for i in 0u64..d {
+            let j_start = if est.interaction_only { i + 1u64 } else { i }
+            n_out = n_out + (d - j_start)
+        }
+    }
+    est.n_output_features = n_out
+    let out = Matrix.zeros(n, n_out)
+    for r in 0u64..n {
+        let src = r * d
+        let dst = r * n_out
+        let col: u64 = 0u64
+        if est.include_bias {
+            out.data[dst] = 1.0f64
+            col = 1u64
+        }
+        for i in 0u64..d {
+            out.data[dst + col] = x.data[src + i]
+            col = col + 1u64
+        }
+        if est.degree >= 2u64 {
+            for i in 0u64..d {
+                let xi = x.data[src + i]
+                let j_start = if est.interaction_only { i + 1u64 } else { i }
+                for j in j_start..d {
+                    out.data[dst + col] = xi * x.data[src + j]
+                    col = col + 1u64
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// SimpleImputer (handles NaN missing values)
+// ============================================================================
+@derive(Copy)
+pub enum ImputeStrategy {
+    Mean,
+    Median,
+    Constant,
+}
+
+pub struct SimpleImputer {
+    pub strategy: ImputeStrategy,
+    pub fill_value: f64,
+    pub statistics: Vec<f64>,
+    pub n_features: u64,
+}
+
+pub fn SimpleImputer.new(strategy: ImputeStrategy, fill_value: f64) -> SimpleImputer {
+    SimpleImputer {
+        strategy,
+        fill_value,
+        statistics: Vec.new<f64>(),
+        n_features: 0u64,
+    }
+}
+
+pub fn SimpleImputer.fit(mut est: SimpleImputer, x: Matrix) {
+    let n = x.rows
+    let d = x.cols
+    est.n_features = d
+    let stats: Vec<f64> = Vec.with_capacity<f64>(d)
+    for c in 0u64..d {
+        match est.strategy {
+            .Constant => stats.push(est.fill_value),
+            .Mean => {
+                let s: f64 = 0.0f64
+                let cnt: u64 = 0u64
+                for r in 0u64..n {
+                    let v = x.data[r * d + c]
+                    if !std.f64.is_nan(v) {
+                        s = s + v
+                        cnt = cnt + 1u64
+                    }
+                }
+                stats.push(if cnt > 0u64 { s / cnt.to_f64() } else { 0.0f64 })
+            }
+            .Median => {
+                let vals: Vec<f64> = Vec.with_capacity<f64>(n)
+                for r in 0u64..n {
+                    let v = x.data[r * d + c]
+                    if !std.f64.is_nan(v) { vals.push(v) }
+                }
+                stats.push(if vals.is_empty() { 0.0f64 } else { median_slice(vals.view_of()) })
+            }
+        }
+    }
+    est.statistics = stats
+}
+
+pub fn SimpleImputer.transform(est: SimpleImputer, x: Matrix) -> Matrix {
+    let out = Matrix.clone_mat(x)
+    let d = x.cols
+    for r in 0u64..x.rows {
+        let off = r * d
+        for c in 0u64..d {
+            if std.f64.is_nan(out.data[off + c]) {
+                out.data[off + c] = est.statistics[c]
+            }
+        }
+    }
+    out
+}
+
+pub fn SimpleImputer.fit_transform(mut est: SimpleImputer, x: Matrix) -> Matrix {
+    est.fit(x)
+    est.transform(x)
+}
+
+// ============================================================================
+// Feature Selection: VarianceThreshold & SelectKBest
+// ============================================================================
+pub struct VarianceThreshold {
+    pub threshold: f64,
+    pub selected: Vec<u64>,
+    pub variances: Vec<f64>,
+}
+
+pub fn VarianceThreshold.new(threshold: f64) -> VarianceThreshold {
+    VarianceThreshold { threshold, selected: Vec.new<u64>(), variances: Vec.new<f64>() }
+}
+
+pub fn VarianceThreshold.fit(mut est: VarianceThreshold, x: Matrix) {
+    let n = x.rows
+    let d = x.cols
+    let nf = n.to_f64()
+    let vars: Vec<f64> = Vec.with_capacity<f64>(d)
+    let sel: Vec<u64> = Vec.new<u64>()
+    for c in 0u64..d {
+        let s: f64 = 0.0f64
+        for r in 0u64..n { s = s + x.data[r * d + c] }
+        let mu = s / nf
+        let vs: f64 = 0.0f64
+        for r in 0u64..n {
+            let diff = x.data[r * d + c] - mu
+            vs = std.f64.fma(diff, diff, vs)
+        }
+        let v = vs / nf
+        vars.push(v)
+        if v > est.threshold {
+            sel.push(c)
+        }
+    }
+    est.variances = vars
+    est.selected = sel
+}
+
+pub fn VarianceThreshold.transform(est: VarianceThreshold, x: Matrix) -> Matrix {
+    x.take_cols(est.selected.view_of())
+}
+
+pub struct SelectKBest {
+    pub k: u64,
+    pub scores: Vec<f64>,
+    pub selected: Vec<u64>,
+}
+
+pub fn SelectKBest.new(k: u64) -> SelectKBest {
+    SelectKBest { k, scores: Vec.new<f64>(), selected: Vec.new<u64>() }
+}
+
+// ANOVA F-score feature selection for classification
+pub fn SelectKBest.fit_classif(mut est: SelectKBest, x: Matrix, y: [u64]) {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    let scores: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    let cls_cnt: Vec<u64> = Vec.filled<u64>(nc, 0u64)
+    for r in 0u64..n { cls_cnt[y[r]] = cls_cnt[y[r]] + 1u64 }
+    let nf = n.to_f64()
+    for c in 0u64..d {
+        let total: f64 = 0.0f64
+        let cls_sum: Vec<f64> = Vec.filled<f64>(nc, 0.0f64)
+        for r in 0u64..n {
+            let v = x.data[r * d + c]
+            total = total + v
+            cls_sum[y[r]] = cls_sum[y[r]] + v
+        }
+        let grand_mean = total / nf
+        let ssb: f64 = 0.0f64
+        let cls_mean: Vec<f64> = Vec.filled<f64>(nc, 0.0f64)
+        for k in 0u64..nc {
+            if cls_cnt[k] > 0u64 {
+                let m = cls_sum[k] / cls_cnt[k].to_f64()
+                cls_mean[k] = m
+                let diff = m - grand_mean
+                ssb = ssb + cls_cnt[k].to_f64() * diff * diff
+            }
+        }
+        let ssw: f64 = 0.0f64
+        for r in 0u64..n {
+            let diff = x.data[r * d + c] - cls_mean[y[r]]
+            ssw = std.f64.fma(diff, diff, ssw)
+        }
+        let dfb = if nc > 1u64 { (nc - 1u64).to_f64() } else { 1.0f64 }
+        let dfw = if n > nc { (n - nc).to_f64() } else { 1.0f64 }
+        let msb = ssb / dfb
+        let msw = ssw / dfw
+        scores[c] = if msw > 1e-15f64 { msb / msw } else { 0.0f64 }
+    }
+    let order = argsort_f64_desc(scores.view_of())
+    let k_use = std.num.min(est.k, d)
+    let sel: Vec<u64> = Vec.with_capacity<u64>(k_use)
+    for i in 0u64..k_use { sel.push(order[i]) }
+    sel.sort()
+    est.scores = scores
+    est.selected = sel
+}
+
+// Pearson F-score feature selection for regression
+pub fn SelectKBest.fit_regression(mut est: SelectKBest, x: Matrix, y: [f64]) {
+    let n = x.rows
+    let d = x.cols
+    let my = mean_f64(y)
+    let syy: f64 = 0.0f64
+    for r in 0u64..n {
+        let dy = y[r] - my
+        syy = std.f64.fma(dy, dy, syy)
+    }
+    let scores: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    let df = if n > 2u64 { (n - 2u64).to_f64() } else { 1.0f64 }
+    for c in 0u64..d {
+        let sx: f64 = 0.0f64
+        for r in 0u64..n { sx = sx + x.data[r * d + c] }
+        let mx = sx / n.to_f64()
+        let sxx: f64 = 0.0f64
+        let sxy: f64 = 0.0f64
+        for r in 0u64..n {
+            let dx = x.data[r * d + c] - mx
+            let dy = y[r] - my
+            sxx = std.f64.fma(dx, dx, sxx)
+            sxy = std.f64.fma(dx, dy, sxy)
+        }
+        let denom = std.f64.sqrt(sxx * syy)
+        if denom > 1e-15f64 {
+            let r_val = sxy / denom
+            let r2 = std.f64.min(r_val * r_val, 1.0f64 - 1e-15f64)
+            scores[c] = (r2 / (1.0f64 - r2)) * df
+        }
+    }
+    let order = argsort_f64_desc(scores.view_of())
+    let k_use = std.num.min(est.k, d)
+    let sel: Vec<u64> = Vec.with_capacity<u64>(k_use)
+    for i in 0u64..k_use { sel.push(order[i]) }
+    sel.sort()
+    est.scores = scores
+    est.selected = sel
+}
+
+pub fn SelectKBest.transform(est: SelectKBest, x: Matrix) -> Matrix {
+    x.take_cols(est.selected.view_of())
+}
+
+// ============================================================================
+// KBinsDiscretizer (quantile binning)
+// ============================================================================
+pub struct KBinsDiscretizer {
+    pub n_bins: u64,
+    pub edges: Vec<Vec<f64>>,
+}
+
+pub fn KBinsDiscretizer.new(n_bins: u64) -> KBinsDiscretizer {
+    KBinsDiscretizer { n_bins, edges: Vec.new<Vec<f64>>() }
+}
+
+pub fn KBinsDiscretizer.fit(mut est: KBinsDiscretizer, x: Matrix) {
+    let n = x.rows
+    let d = x.cols
+    let all_edges: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    let col: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    for c in 0u64..d {
+        for r in 0u64..n { col[r] = x.data[r * d + c] }
+        sort_f64(mut col.items.slice_mut(0u64, n))
+        let e: Vec<f64> = Vec.with_capacity<f64>(est.n_bins + 1u64)
+        for b in 0u64..(est.n_bins + 1u64) {
+            let q = b.to_f64() / est.n_bins.to_f64()
+            e.push(quantile_sorted(col.view_of(), q))
+        }
+        all_edges.push(e)
+    }
+    est.edges = all_edges
+}
+
+pub fn KBinsDiscretizer.transform(est: KBinsDiscretizer, x: Matrix) -> Matrix {
+    let n = x.rows
+    let d = x.cols
+    let out = Matrix.zeros(n, d)
+    for r in 0u64..n {
+        for c in 0u64..d {
+            let v = x.data[r * d + c]
+            let e = est.edges[c].view_of()
+            let bin: u64 = 0u64
+            while bin + 1u64 < est.n_bins && v > e[bin + 1u64] {
+                bin = bin + 1u64
+            }
+            out.data[r * d + c] = bin.to_f64()
+        }
+    }
+    out
+}
+
+// ============================================================================
+// TfidfVectorizer / CountVectorizer (text feature extraction)
+// ============================================================================
+pub struct TfidfVectorizer {
+    pub vocab: Map<str, u64>,
+    pub idf: Vec<f64>,
+    pub use_idf: bool,
+    pub max_features: u64,
+}
+
+pub fn TfidfVectorizer.new(use_idf: bool, max_features: u64) -> TfidfVectorizer {
+    TfidfVectorizer {
+        vocab: Map.new<str, u64>(),
+        idf: Vec.new<f64>(),
+        use_idf,
+        max_features,
+    }
+}
+
+priv fn tokenize_doc(doc: str) -> Vec<str> {
+    let lower = std.text.ascii_lower_str(doc)
+    let out: Vec<str> = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..lower.len() {
+        let b = lower.byte(i)
+        let is_alnum = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if is_alnum {
+            cur.push_byte(b)
+        } else if cur.len() > 0u64 {
+            let tok = cur.to_str() catch { _ => "" }
+            if tok.len() >= 2u64 {
+                out.push(tok)
+            }
+            cur.clear()
+        }
+    }
+    if cur.len() > 0u64 {
+        let tok = cur.to_str() catch { _ => "" }
+        if tok.len() >= 2u64 {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+pub fn TfidfVectorizer.fit_transform(mut est: TfidfVectorizer, docs: [str]) -> Matrix {
+    let n_docs = docs.len()
+    let df: Map<str, u64> = Map.new<str, u64>()
+    let tf_total: Map<str, u64> = Map.new<str, u64>()
+    let tokenized: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    for d in 0u64..n_docs {
+        let toks = tokenize_doc(docs[d])
+        let seen: Set<str> = Set.new<str>()
+        for t in 0u64..toks.len() {
+            let tok = toks[t]
+            let prev = tf_total.lookup(tok) ?? 0u64
+            tf_total.insert(tok.clone(), prev + 1u64)
+            if seen.insert(tok.clone()) {
+                let pdf = df.lookup(tok) ?? 0u64
+                df.insert(tok.clone(), pdf + 1u64)
+            }
+        }
+        tokenized.push(toks)
+    }
+    let keys = tf_total.keys_view()
+    let freqs: Vec<f64> = Vec.with_capacity<f64>(keys.len())
+    for i in 0u64..keys.len() {
+        freqs.push((tf_total.lookup(keys[i]) ?? 0u64).to_f64())
+    }
+    let order = argsort_f64_desc(freqs.view_of())
+    let v_size = if est.max_features > 0u64 {
+        std.num.min(est.max_features, keys.len())
+    } else {
+        keys.len()
+    }
+    let vocab: Map<str, u64> = Map.new<str, u64>()
+    let idf: Vec<f64> = Vec.with_capacity<f64>(v_size)
+    for i in 0u64..v_size {
+        let w = keys[order[i]]
+        vocab.insert(w.clone(), i)
+        let d_cnt = (df.lookup(w) ?? 0u64).to_f64()
+        let idf_v = if est.use_idf {
+            std.f64.ln((1.0f64 + n_docs.to_f64()) / (1.0f64 + d_cnt)) + 1.0f64
+        } else {
+            1.0f64
+        }
+        idf.push(idf_v)
+    }
+    est.vocab = vocab
+    est.idf = idf
+    let mat = Matrix.zeros(n_docs, v_size)
+    for d in 0u64..n_docs {
+        let toks = tokenized[d].view_of()
+        let row_off = d * v_size
+        for t in 0u64..toks.len() {
+            let .Some(idx) = est.vocab.lookup(toks[t]) else { continue }
+            mat.data[row_off + idx] = mat.data[row_off + idx] + 1.0f64
+        }
+        if est.use_idf {
+            for c in 0u64..v_size {
+                mat.data[row_off + c] = mat.data[row_off + c] * est.idf[c]
+            }
+            let row = mat.row(d)
+            let nrm = std.f64.sqrt(dot_f64(row, row))
+            if nrm > 1e-12f64 {
+                let inv = 1.0f64 / nrm
+                for c in 0u64..v_size {
+                    mat.data[row_off + c] = mat.data[row_off + c] * inv
+                }
+            }
+        }
+    }
+    mat
+}

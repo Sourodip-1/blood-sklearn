@@ -1,0 +1,1782 @@
+namespace sklearn
+
+// Core errors shared across blood_sklearn.
+pub struct SklearnError {
+    pub msg: str,
+}
+
+pub fn sk_err(msg: str) -> SklearnError {
+    SklearnError { msg: msg.clone() }
+}
+
+// ============================================================================
+// Matrix (row-major f64) & MatrixF32 (row-major f32)
+// ============================================================================
+pub struct Matrix {
+    pub data: Vec<f64>,
+    pub rows: u64,
+    pub cols: u64,
+}
+
+pub fn Matrix.zeros(rows: u64, cols: u64) -> Matrix {
+    Matrix { data: Vec.filled<f64>(rows * cols, 0.0f64), rows, cols }
+}
+
+pub fn Matrix.filled(rows: u64, cols: u64, val: f64) -> Matrix {
+    Matrix { data: Vec.filled<f64>(rows * cols, val), rows, cols }
+}
+
+pub fn Matrix.from_vec(rows: u64, cols: u64, move data: Vec<f64>) -> Matrix {
+    assert data.len() == rows * cols
+    Matrix { data, rows, cols }
+}
+
+pub fn Matrix.identity(n: u64) -> Matrix {
+    let m = Matrix.zeros(n, n)
+    for i in 0u64..n {
+        m.data[i * n + i] = 1.0f64
+    }
+    m
+}
+
+pub fn Matrix.clone_mat(m: Matrix) -> Matrix {
+    Matrix { data: m.data.view_of().to_vec(), rows: m.rows, cols: m.cols }
+}
+
+pub fn Matrix.view(m: Matrix) -> [f64] {
+    m.data.view_of()
+}
+
+pub fn Matrix.slice_mut(mut m: Matrix) -> [f64] {
+    let n = m.rows * m.cols
+    m.data.items.slice_mut(0u64, n)
+}
+
+pub fn Matrix.row(m: Matrix, r: u64) -> [f64] {
+    let start = r * m.cols
+    m.data.view_of()[start..(start + m.cols)]
+}
+
+pub fn Matrix.row_mut(mut m: Matrix, r: u64) -> [f64] {
+    let start = r * m.cols
+    m.data.items.slice_mut(start, start + m.cols)
+}
+
+pub fn Matrix.get(m: Matrix, r: u64, c: u64) -> f64 {
+    m.data[r * m.cols + c]
+}
+
+pub fn Matrix.set(mut m: Matrix, r: u64, c: u64, v: f64) {
+    m.data[r * m.cols + c] = v
+}
+
+pub fn Matrix.transpose(m: Matrix) -> Matrix {
+    let out = Matrix.zeros(m.cols, m.rows)
+    let r_n = m.rows
+    let c_n = m.cols
+    // Cache-blocked transpose
+    let bs: u64 = 32u64
+    let i0: u64 = 0u64
+    while i0 < r_n {
+        let i1 = std.num.min(i0 + bs, r_n)
+        let j0: u64 = 0u64
+        while j0 < c_n {
+            let j1 = std.num.min(j0 + bs, c_n)
+            for i in i0..i1 {
+                let src_row = i * c_n
+                for j in j0..j1 {
+                    out.data[j * r_n + i] = m.data[src_row + j]
+                }
+            }
+            j0 = j0 + bs
+        }
+        i0 = i0 + bs
+    }
+    out
+}
+
+pub fn Matrix.take_rows(m: Matrix, idxs: [u64]) -> Matrix {
+    let out = Matrix.zeros(idxs.len(), m.cols)
+    let cols = m.cols
+    for k in 0u64..idxs.len() {
+        let src_off = idxs[k] * cols
+        let dst_off = k * cols
+        for j in 0u64..cols {
+            out.data[dst_off + j] = m.data[src_off + j]
+        }
+    }
+    out
+}
+
+pub fn Matrix.take_cols(m: Matrix, idxs: [u64]) -> Matrix {
+    let k_n = idxs.len()
+    let out = Matrix.zeros(m.rows, k_n)
+    let cols = m.cols
+    for i in 0u64..m.rows {
+        let src_off = i * cols
+        let dst_off = i * k_n
+        for j in 0u64..k_n {
+            out.data[dst_off + j] = m.data[src_off + idxs[j]]
+        }
+    }
+    out
+}
+
+pub fn Matrix.slice_rows(m: Matrix, r0: u64, r1: u64) -> Matrix {
+    let nrows = r1 - r0
+    let start = r0 * m.cols
+    let end = r1 * m.cols
+    let d = m.data.view_of()[start..end].to_vec()
+    Matrix { data: d, rows: nrows, cols: m.cols }
+}
+
+pub fn Matrix.hstack(a: Matrix, b: Matrix) -> Matrix {
+    assert a.rows == b.rows
+    let nc = a.cols + b.cols
+    let out = Matrix.zeros(a.rows, nc)
+    for i in 0u64..a.rows {
+        let ao = i * a.cols
+        let bo = i * b.cols
+        let oo = i * nc
+        for j in 0u64..a.cols {
+            out.data[oo + j] = a.data[ao + j]
+        }
+        for j in 0u64..b.cols {
+            out.data[oo + a.cols + j] = b.data[bo + j]
+        }
+    }
+    out
+}
+
+pub fn Matrix.to_f32(m: Matrix) -> MatrixF32 {
+    let n = m.rows * m.cols
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        out.push(m.data[i].to_f32())
+    }
+    MatrixF32 { data: out, rows: m.rows, cols: m.cols }
+}
+
+pub fn Matrix.frobenius_norm(m: Matrix) -> f64 {
+    std.f64.sqrt(dot_f64(m.view(), m.view()))
+}
+
+pub fn Matrix.trace(m: Matrix) -> f64 {
+    let n = std.num.min(m.rows, m.cols)
+    let acc: f64 = 0.0f64
+    for i in 0u64..n {
+        acc = acc + m.data[i * m.cols + i]
+    }
+    acc
+}
+
+pub struct MatrixF32 {
+    pub data: Vec<f32>,
+    pub rows: u64,
+    pub cols: u64,
+}
+
+pub fn MatrixF32.zeros(rows: u64, cols: u64) -> MatrixF32 {
+    MatrixF32 { data: Vec.filled<f32>(rows * cols, 0.0f32), rows, cols }
+}
+
+pub fn MatrixF32.from_vec(rows: u64, cols: u64, move data: Vec<f32>) -> MatrixF32 {
+    assert data.len() == rows * cols
+    MatrixF32 { data, rows, cols }
+}
+
+pub fn MatrixF32.view(m: MatrixF32) -> [f32] {
+    m.data.view_of()
+}
+
+pub fn MatrixF32.slice_mut(mut m: MatrixF32) -> [f32] {
+    let n = m.rows * m.cols
+    m.data.items.slice_mut(0u64, n)
+}
+
+pub fn MatrixF32.row(m: MatrixF32, r: u64) -> [f32] {
+    let start = r * m.cols
+    m.data.view_of()[start..(start + m.cols)]
+}
+
+pub fn MatrixF32.to_f64(m: MatrixF32) -> Matrix {
+    let n = m.rows * m.cols
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        out.push(m.data[i].to_f64())
+    }
+    Matrix { data: out, rows: m.rows, cols: m.cols }
+}
+
+// ============================================================================
+// Low-level SIMD vector ops (AVX2 / FMA via std.simd)
+// ============================================================================
+pub fn zero_f64(mut xs: [f64]) {
+    let n = xs.len()
+    let z = std.simd.f64x4.splat(0.0f64)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        std.simd.f64x4.store_slice(z, mut xs, i)
+        i = i + 4u64
+    }
+    while i < n {
+        xs[i] = 0.0f64
+        i = i + 1u64
+    }
+}
+
+pub fn zero_f32(mut xs: [f32]) {
+    let n = xs.len()
+    let z = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        std.simd.f32x8.store_slice(z, mut xs, i)
+        i = i + 8u64
+    }
+    while i < n {
+        xs[i] = 0.0f32
+        i = i + 1u64
+    }
+}
+
+pub fn zero_u64(mut xs: [u64]) {
+    let n = xs.len()
+    for i in 0u64..n {
+        xs[i] = 0u64
+    }
+}
+
+pub fn dot_f64(a: [f64], b: [f64]) -> f64 {
+    let n = a.len()
+    let acc0 = std.simd.f64x4.splat(0.0f64)
+    let acc1 = std.simd.f64x4.splat(0.0f64)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        acc0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i), acc0)
+        acc1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 4u64), std.simd.f64x4.load_slice(b, i + 4u64), acc1)
+        i = i + 8u64
+    }
+    acc0 = std.simd.f64x4.add(acc0, acc1)
+    while i + 4u64 <= n {
+        acc0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i), acc0)
+        i = i + 4u64
+    }
+    let sum = std.simd.f64x4.reduce_add(acc0)
+    while i < n {
+        sum = std.f64.fma(a[i], b[i], sum)
+        i = i + 1u64
+    }
+    sum
+}
+
+pub fn dot_f32(a: [f32], b: [f32]) -> f32 {
+    let n = a.len()
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), acc0)
+        acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8u64), std.simd.f32x8.load_slice(b, i + 8u64), acc1)
+        i = i + 16u64
+    }
+    acc0 = std.simd.f32x8.add(acc0, acc1)
+    while i + 8u64 <= n {
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), acc0)
+        i = i + 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(acc0)
+    while i < n {
+        sum = std.f32.fma(a[i], b[i], sum)
+        i = i + 1u64
+    }
+    sum
+}
+
+pub fn sq_dist_f64(a: [f64], b: [f64]) -> f64 {
+    let n = a.len()
+    let acc0 = std.simd.f64x4.splat(0.0f64)
+    let acc1 = std.simd.f64x4.splat(0.0f64)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let d0 = std.simd.f64x4.sub(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i))
+        let d1 = std.simd.f64x4.sub(std.simd.f64x4.load_slice(a, i + 4u64), std.simd.f64x4.load_slice(b, i + 4u64))
+        acc0 = std.simd.f64x4.fma(d0, d0, acc0)
+        acc1 = std.simd.f64x4.fma(d1, d1, acc1)
+        i = i + 8u64
+    }
+    acc0 = std.simd.f64x4.add(acc0, acc1)
+    while i + 4u64 <= n {
+        let d = std.simd.f64x4.sub(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i))
+        acc0 = std.simd.f64x4.fma(d, d, acc0)
+        i = i + 4u64
+    }
+    let sum = std.simd.f64x4.reduce_add(acc0)
+    while i < n {
+        let d = a[i] - b[i]
+        sum = std.f64.fma(d, d, sum)
+        i = i + 1u64
+    }
+    sum
+}
+
+pub fn sq_dist_f32(a: [f32], b: [f32]) -> f32 {
+    let n = a.len()
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let d0 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i))
+        let d1 = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i + 8u64), std.simd.f32x8.load_slice(b, i + 8u64))
+        acc0 = std.simd.f32x8.fma(d0, d0, acc0)
+        acc1 = std.simd.f32x8.fma(d1, d1, acc1)
+        i = i + 16u64
+    }
+    acc0 = std.simd.f32x8.add(acc0, acc1)
+    while i + 8u64 <= n {
+        let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i))
+        acc0 = std.simd.f32x8.fma(d, d, acc0)
+        i = i + 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(acc0)
+    while i < n {
+        let d = a[i] - b[i]
+        sum = std.f32.fma(d, d, sum)
+        i = i + 1u64
+    }
+    sum
+}
+
+pub fn axpy_f64(alpha: f64, x: [f64], mut y: [f64]) {
+    let n = x.len()
+    let va = std.simd.f64x4.splat(alpha)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let vx = std.simd.f64x4.load_slice(x, i)
+        let vy = std.simd.f64x4.load_slice(y, i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(va, vx, vy), mut y, i)
+        i = i + 4u64
+    }
+    while i < n {
+        y[i] = std.f64.fma(alpha, x[i], y[i])
+        i = i + 1u64
+    }
+}
+
+pub fn scal_f64(alpha: f64, mut x: [f64]) {
+    let n = x.len()
+    let va = std.simd.f64x4.splat(alpha)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let vx = std.simd.f64x4.load_slice(x, i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.mul(va, vx), mut x, i)
+        i = i + 4u64
+    }
+    while i < n {
+        x[i] = x[i] * alpha
+        i = i + 1u64
+    }
+}
+
+pub fn sum_f64(xs: [f64]) -> f64 {
+    let n = xs.len()
+    let acc = std.simd.f64x4.splat(0.0f64)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        acc = std.simd.f64x4.add(acc, std.simd.f64x4.load_slice(xs, i))
+        i = i + 4u64
+    }
+    let s = std.simd.f64x4.reduce_add(acc)
+    while i < n {
+        s = s + xs[i]
+        i = i + 1u64
+    }
+    s
+}
+
+pub fn mean_f64(xs: [f64]) -> f64 {
+    if xs.len() == 0u64 {
+        return 0.0f64
+    }
+    sum_f64(xs) / xs.len().to_f64()
+}
+
+pub fn var_f64(xs: [f64], mean_val: f64) -> f64 {
+    let n = xs.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    let acc: f64 = 0.0f64
+    for i in 0u64..n {
+        let d = xs[i] - mean_val
+        acc = std.f64.fma(d, d, acc)
+    }
+    acc / n.to_f64()
+}
+
+pub fn max_f64(xs: [f64]) -> f64 {
+    let m = xs[0u64]
+    for i in 1u64..xs.len() {
+        if xs[i] > m {
+            m = xs[i]
+        }
+    }
+    m
+}
+
+pub fn min_f64(xs: [f64]) -> f64 {
+    let m = xs[0u64]
+    for i in 1u64..xs.len() {
+        if xs[i] < m {
+            m = xs[i]
+        }
+    }
+    m
+}
+
+pub fn argmax_f64(xs: [f64]) -> u64 {
+    let best: u64 = 0u64
+    let best_v = xs[0u64]
+    for i in 1u64..xs.len() {
+        if xs[i] > best_v {
+            best_v = xs[i]
+            best = i
+        }
+    }
+    best
+}
+
+pub fn argmin_f64(xs: [f64]) -> u64 {
+    let best: u64 = 0u64
+    let best_v = xs[0u64]
+    for i in 1u64..xs.len() {
+        if xs[i] < best_v {
+            best_v = xs[i]
+            best = i
+        }
+    }
+    best
+}
+
+pub fn argmax_u64(xs: [u64]) -> u64 {
+    let best: u64 = 0u64
+    let best_v = xs[0u64]
+    for i in 1u64..xs.len() {
+        if xs[i] > best_v {
+            best_v = xs[i]
+            best = i
+        }
+    }
+    best
+}
+
+pub fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0f64 {
+        let z = std.f64.exp(-x)
+        1.0f64 / (1.0f64 + z)
+    } else {
+        let z = std.f64.exp(x)
+        z / (1.0f64 + z)
+    }
+}
+
+pub fn log_sum_exp(xs: [f64]) -> f64 {
+    let m = max_f64(xs)
+    if !std.f64.is_finite(m) {
+        return m
+    }
+    let s: f64 = 0.0f64
+    for i in 0u64..xs.len() {
+        s = s + std.f64.exp(xs[i] - m)
+    }
+    m + std.f64.ln(s)
+}
+
+pub fn softmax_inplace(mut xs: [f64]) {
+    let n = xs.len()
+    let m = max_f64(xs)
+    let s: f64 = 0.0f64
+    for i in 0u64..n {
+        let e = std.f64.exp(xs[i] - m)
+        xs[i] = e
+        s = s + e
+    }
+    let inv = 1.0f64 / s
+    for i in 0u64..n {
+        xs[i] = xs[i] * inv
+    }
+}
+
+pub fn checksum_f64(xs: [f64]) -> f64 {
+    sum_f64(xs)
+}
+
+pub fn checksum_f32(xs: [f32]) -> f64 {
+    let acc: f64 = 0.0f64
+    for i in 0u64..xs.len() {
+        acc = acc + xs[i].to_f64()
+    }
+    acc
+}
+
+pub fn ms_since(t0: u64, t1: u64) -> f64 {
+    (t1 - t0).to_f64() / 1_000_000.0f64
+}
+
+// ============================================================================
+// Register-tiled SIMD Matrix Multiplication (f64 & f32, sequential & parallel)
+// ============================================================================
+priv fn micro_4x8_f64(
+    a: [f64], b: [f64], mut c: [f64],
+    c_row_off: u64, k_dim: u64, n: u64,
+    i0: u64, j0: u64, k0: u64, k1: u64,
+) {
+    let r0 = (i0 - c_row_off) * n + j0
+    let r1 = r0 + n
+    let r2 = r1 + n
+    let r3 = r2 + n
+
+    let c00 = std.simd.f64x4.load_slice(c, r0)
+    let c01 = std.simd.f64x4.load_slice(c, r0 + 4u64)
+    let c10 = std.simd.f64x4.load_slice(c, r1)
+    let c11 = std.simd.f64x4.load_slice(c, r1 + 4u64)
+    let c20 = std.simd.f64x4.load_slice(c, r2)
+    let c21 = std.simd.f64x4.load_slice(c, r2 + 4u64)
+    let c30 = std.simd.f64x4.load_slice(c, r3)
+    let c31 = std.simd.f64x4.load_slice(c, r3 + 4u64)
+
+    let a0 = i0 * k_dim
+    let a1 = a0 + k_dim
+    let a2 = a1 + k_dim
+    let a3 = a2 + k_dim
+
+    for k in k0..k1 {
+        let bk = k * n + j0
+        let b0 = std.simd.f64x4.load_slice(b, bk)
+        let b1 = std.simd.f64x4.load_slice(b, bk + 4u64)
+
+        let av0 = std.simd.f64x4.splat(a[a0 + k])
+        c00 = std.simd.f64x4.fma(av0, b0, c00)
+        c01 = std.simd.f64x4.fma(av0, b1, c01)
+
+        let av1 = std.simd.f64x4.splat(a[a1 + k])
+        c10 = std.simd.f64x4.fma(av1, b0, c10)
+        c11 = std.simd.f64x4.fma(av1, b1, c11)
+
+        let av2 = std.simd.f64x4.splat(a[a2 + k])
+        c20 = std.simd.f64x4.fma(av2, b0, c20)
+        c21 = std.simd.f64x4.fma(av2, b1, c21)
+
+        let av3 = std.simd.f64x4.splat(a[a3 + k])
+        c30 = std.simd.f64x4.fma(av3, b0, c30)
+        c31 = std.simd.f64x4.fma(av3, b1, c31)
+    }
+
+    std.simd.f64x4.store_slice(c00, mut c, r0)
+    std.simd.f64x4.store_slice(c01, mut c, r0 + 4u64)
+    std.simd.f64x4.store_slice(c10, mut c, r1)
+    std.simd.f64x4.store_slice(c11, mut c, r1 + 4u64)
+    std.simd.f64x4.store_slice(c20, mut c, r2)
+    std.simd.f64x4.store_slice(c21, mut c, r2 + 4u64)
+    std.simd.f64x4.store_slice(c30, mut c, r3)
+    std.simd.f64x4.store_slice(c31, mut c, r3 + 4u64)
+}
+
+priv fn matmul_nn_rows_f64(
+    a: [f64], b: [f64], mut c_chunk: [f64],
+    row_start: u64, row_end: u64, k_dim: u64, n: u64,
+) {
+    zero_f64(mut c_chunk)
+    let bm: u64 = 64u64
+    let bk: u64 = 64u64
+    let bn: u64 = 64u64
+    let i0 = row_start
+    while i0 < row_end {
+        let i1 = std.num.min(i0 + bm, row_end)
+        let k0: u64 = 0u64
+        while k0 < k_dim {
+            let k1 = std.num.min(k0 + bk, k_dim)
+            let j0: u64 = 0u64
+            while j0 < n {
+                let j1 = std.num.min(j0 + bn, n)
+                let i = i0
+                while i + 4u64 <= i1 {
+                    let j = j0
+                    while j + 8u64 <= j1 {
+                        micro_4x8_f64(a, b, mut c_chunk, row_start, k_dim, n, i, j, k0, k1)
+                        j = j + 8u64
+                    }
+                    for jr in j..j1 {
+                        for r in i..(i + 4u64) {
+                            let c_idx = (r - row_start) * n + jr
+                            let acc = c_chunk[c_idx]
+                            let a_off = r * k_dim
+                            for k in k0..k1 {
+                                acc = std.f64.fma(a[a_off + k], b[k * n + jr], acc)
+                            }
+                            c_chunk[c_idx] = acc
+                        }
+                    }
+                    i = i + 4u64
+                }
+                while i < i1 {
+                    let c_row = (i - row_start) * n
+                    let a_row = i * k_dim
+                    for k in k0..k1 {
+                        let aik = a[a_row + k]
+                        let b_row = k * n
+                        let vaik = std.simd.f64x4.splat(aik)
+                        let j = j0
+                        while j + 4u64 <= j1 {
+                            let vb = std.simd.f64x4.load_slice(b, b_row + j)
+                            let vc = std.simd.f64x4.load_slice(c_chunk, c_row + j)
+                            std.simd.f64x4.store_slice(std.simd.f64x4.fma(vaik, vb, vc), mut c_chunk, c_row + j)
+                            j = j + 4u64
+                        }
+                        while j < j1 {
+                            c_chunk[c_row + j] = std.f64.fma(aik, b[b_row + j], c_chunk[c_row + j])
+                            j = j + 1u64
+                        }
+                    }
+                    i = i + 1u64
+                }
+                j0 = j0 + bn
+            }
+            k0 = k0 + bk
+        }
+        i0 = i0 + bm
+    }
+}
+
+pub fn matmul_nn_f64(a: [f64], b: [f64], mut c: [f64], m: u64, k_dim: u64, n: u64) {
+    matmul_nn_rows_f64(a, b, mut c, 0u64, m, k_dim, n)
+}
+
+pub fn matmul_nn_par_f64(a: [f64], b: [f64], mut c: [f64], m: u64, k_dim: u64, n: u64) needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || m * k_dim * n < 200_000u64 || m < 16u64 {
+        matmul_nn_rows_f64(a, b, mut c, 0u64, m, k_dim, n)
+        return
+    }
+    let rows_per = ((m + w - 1u64) / w + 3u64) / 4u64 * 4u64
+    let chunk_len = rows_per * n
+    std.tasks.par_for_chunks_mut(mut c, chunk_len) { idx, mut chunk =>
+        let r0 = idx * rows_per
+        let r1 = r0 + chunk.len() / n
+        matmul_nn_rows_f64(a, b, mut chunk, r0, r1, k_dim, n)
+    }
+}
+
+pub fn matmul_mat(a: Matrix, b: Matrix) -> Matrix {
+    assert a.cols == b.rows
+    let out = Matrix.zeros(a.rows, b.cols)
+    matmul_nn_f64(a.view(), b.view(), mut out.slice_mut(), a.rows, a.cols, b.cols)
+    out
+}
+
+pub fn matmul_mat_par(a: Matrix, b: Matrix) -> Matrix needs { std.tasks.Tasks } {
+    assert a.cols == b.rows
+    let out = Matrix.zeros(a.rows, b.cols)
+    matmul_nn_par_f64(a.view(), b.view(), mut out.slice_mut(), a.rows, a.cols, b.cols)
+    out
+}
+
+// C = A @ B^T (A: [m, k], B: [n, k], C: [m, n])
+pub fn matmul_nt_f64(a: [f64], b: [f64], mut c: [f64], m: u64, k_dim: u64, n: u64) {
+    for i in 0u64..m {
+        let a_row = a[(i * k_dim)..((i + 1u64) * k_dim)]
+        let c_off = i * n
+        for j in 0u64..n {
+            let b_row = b[(j * k_dim)..((j + 1u64) * k_dim)]
+            c[c_off + j] = dot_f64(a_row, b_row)
+        }
+    }
+}
+
+pub fn matmul_nt_par_f64(a: [f64], b: [f64], mut c: [f64], m: u64, k_dim: u64, n: u64) needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || m * k_dim * n < 200_000u64 || m < 16u64 {
+        matmul_nt_f64(a, b, mut c, m, k_dim, n)
+        return
+    }
+    let rows_per = (m + w - 1u64) / w
+    let chunk_len = rows_per * n
+    std.tasks.par_for_chunks_mut(mut c, chunk_len) { idx, mut chunk =>
+        let r0 = idx * rows_per
+        let r_cnt = chunk.len() / n
+        for ii in 0u64..r_cnt {
+            let a_row = a[((r0 + ii) * k_dim)..((r0 + ii + 1u64) * k_dim)]
+            let c_off = ii * n
+            for j in 0u64..n {
+                let b_row = b[(j * k_dim)..((j + 1u64) * k_dim)]
+                chunk[c_off + j] = dot_f64(a_row, b_row)
+            }
+        }
+    }
+}
+
+// C = A^T @ B (A: [k, m], B: [k, n], C: [m, n])
+pub fn matmul_tn_f64(a: [f64], b: [f64], mut c: [f64], m: u64, k_dim: u64, n: u64) {
+    zero_f64(mut c)
+    for k in 0u64..k_dim {
+        let a_row = k * m
+        let b_row = k * n
+        for i in 0u64..m {
+            let aki = a[a_row + i]
+            let vaki = std.simd.f64x4.splat(aki)
+            let c_row = i * n
+            let j: u64 = 0u64
+            while j + 4u64 <= n {
+                let vb = std.simd.f64x4.load_slice(b, b_row + j)
+                let vc = std.simd.f64x4.load_slice(c, c_row + j)
+                std.simd.f64x4.store_slice(std.simd.f64x4.fma(vaki, vb, vc), mut c, c_row + j)
+                j = j + 4u64
+            }
+            while j < n {
+                c[c_row + j] = std.f64.fma(aki, b[b_row + j], c[c_row + j])
+                j = j + 1u64
+            }
+        }
+    }
+}
+
+// Parallel symmetric Gram matrix: G = X^T @ X (X: [n, d], G: [d, d])
+// Powered by L2-blocked register-tiled 4x12 / 4x8 f64x4 dsyrk micro-kernel!
+pub fn gram_xtx_par_f64(x: [f64], n: u64, d: u64) -> Matrix needs { std.tasks.Tasks } {
+    let w = std.num.max(1u64, std.tasks.Tasks.width())
+    let n_chunks = if w <= 1u64 || n * d * d < 200_000u64 || n < 64u64 { 1u64 } else { w }
+    let rows_per = (n + n_chunks - 1u64) / n_chunks
+    let dd = d * d
+    let partials: Vec<f64> = Vec.filled<f64>(n_chunks * dd, 0.0f64)
+    std.tasks.par_for_chunks_mut(mut partials.items.slice_mut(0u64, n_chunks * dd), dd) { idx, mut g_loc =>
+        let r0 = idx * rows_per
+        let r1 = std.num.min(r0 + rows_per, n)
+        dsyrk_rows_chunk(x, d, r0, r1, mut g_loc)
+    }
+    let out = Matrix.zeros(d, d)
+    for c in 0u64..n_chunks {
+        let base = c * dd
+        for i in 0u64..d {
+            for j in i..d {
+                out.data[i * d + j] = out.data[i * d + j] + partials[base + i * d + j]
+            }
+        }
+    }
+    for i in 0u64..d {
+        for j in (i + 1u64)..d {
+            out.data[j * d + i] = out.data[i * d + j]
+        }
+    }
+    out
+}
+
+pub fn matvec_f64(a: [f64], m: u64, n: u64, x: [f64], mut y: [f64]) {
+    for i in 0u64..m {
+        y[i] = dot_f64(a[(i * n)..((i + 1u64) * n)], x)
+    }
+}
+
+pub fn matvec_t_f64(a: [f64], m: u64, n: u64, x: [f64], mut y: [f64]) {
+    zero_f64(mut y)
+    for i in 0u64..m {
+        let xi = x[i]
+        axpy_f64(xi, a[(i * n)..((i + 1u64) * n)], mut y)
+    }
+}
+
+// Fast f32 register-tiled 4x16 matmul (AVX2 FMA)
+priv fn micro_4x16_f32(
+    a: [f32], b: [f32], mut c: [f32],
+    c_row_off: u64, k_dim: u64, n: u64,
+    i0: u64, j0: u64, k0: u64, k1: u64,
+) {
+    let r0 = (i0 - c_row_off) * n + j0
+    let r1 = r0 + n
+    let r2 = r1 + n
+    let r3 = r2 + n
+
+    let c00 = std.simd.f32x8.load_slice(c, r0)
+    let c01 = std.simd.f32x8.load_slice(c, r0 + 8u64)
+    let c10 = std.simd.f32x8.load_slice(c, r1)
+    let c11 = std.simd.f32x8.load_slice(c, r1 + 8u64)
+    let c20 = std.simd.f32x8.load_slice(c, r2)
+    let c21 = std.simd.f32x8.load_slice(c, r2 + 8u64)
+    let c30 = std.simd.f32x8.load_slice(c, r3)
+    let c31 = std.simd.f32x8.load_slice(c, r3 + 8u64)
+
+    let a0 = i0 * k_dim
+    let a1 = a0 + k_dim
+    let a2 = a1 + k_dim
+    let a3 = a2 + k_dim
+
+    for k in k0..k1 {
+        let bk = k * n + j0
+        let b0 = std.simd.f32x8.load_slice(b, bk)
+        let b1 = std.simd.f32x8.load_slice(b, bk + 8u64)
+
+        let av0 = std.simd.f32x8.splat(a[a0 + k])
+        c00 = std.simd.f32x8.fma(av0, b0, c00)
+        c01 = std.simd.f32x8.fma(av0, b1, c01)
+
+        let av1 = std.simd.f32x8.splat(a[a1 + k])
+        c10 = std.simd.f32x8.fma(av1, b0, c10)
+        c11 = std.simd.f32x8.fma(av1, b1, c11)
+
+        let av2 = std.simd.f32x8.splat(a[a2 + k])
+        c20 = std.simd.f32x8.fma(av2, b0, c20)
+        c21 = std.simd.f32x8.fma(av2, b1, c21)
+
+        let av3 = std.simd.f32x8.splat(a[a3 + k])
+        c30 = std.simd.f32x8.fma(av3, b0, c30)
+        c31 = std.simd.f32x8.fma(av3, b1, c31)
+    }
+
+    std.simd.f32x8.store_slice(c00, mut c, r0)
+    std.simd.f32x8.store_slice(c01, mut c, r0 + 8u64)
+    std.simd.f32x8.store_slice(c10, mut c, r1)
+    std.simd.f32x8.store_slice(c11, mut c, r1 + 8u64)
+    std.simd.f32x8.store_slice(c20, mut c, r2)
+    std.simd.f32x8.store_slice(c21, mut c, r2 + 8u64)
+    std.simd.f32x8.store_slice(c30, mut c, r3)
+    std.simd.f32x8.store_slice(c31, mut c, r3 + 8u64)
+}
+
+priv fn matmul_nn_rows_f32(
+    a: [f32], b: [f32], mut c_chunk: [f32],
+    row_start: u64, row_end: u64, k_dim: u64, n: u64,
+) {
+    zero_f32(mut c_chunk)
+    let bm: u64 = 64u64
+    let bk: u64 = 64u64
+    let bn: u64 = 64u64
+    let i0 = row_start
+    while i0 < row_end {
+        let i1 = std.num.min(i0 + bm, row_end)
+        let k0: u64 = 0u64
+        while k0 < k_dim {
+            let k1 = std.num.min(k0 + bk, k_dim)
+            let j0: u64 = 0u64
+            while j0 < n {
+                let j1 = std.num.min(j0 + bn, n)
+                let i = i0
+                while i + 4u64 <= i1 {
+                    let j = j0
+                    while j + 16u64 <= j1 {
+                        micro_4x16_f32(a, b, mut c_chunk, row_start, k_dim, n, i, j, k0, k1)
+                        j = j + 16u64
+                    }
+                    // Vectorized 4x8 remainder tile (fixes n=8..15 like 10-class logits!)
+                    while j + 8u64 <= j1 {
+                        let r0 = (i - row_start) * n + j
+                        let r1 = r0 + n
+                        let r2 = r1 + n
+                        let r3 = r2 + n
+                        let c0 = std.simd.f32x8.load_slice(c_chunk, r0)
+                        let c1 = std.simd.f32x8.load_slice(c_chunk, r1)
+                        let c2 = std.simd.f32x8.load_slice(c_chunk, r2)
+                        let c3 = std.simd.f32x8.load_slice(c_chunk, r3)
+                        let a0 = i * k_dim
+                        let a1 = a0 + k_dim
+                        let a2 = a1 + k_dim
+                        let a3 = a2 + k_dim
+                        for k in k0..k1 {
+                            let bv = std.simd.f32x8.load_slice(b, k * n + j)
+                            c0 = std.simd.f32x8.fma(std.simd.f32x8.splat(a[a0 + k]), bv, c0)
+                            c1 = std.simd.f32x8.fma(std.simd.f32x8.splat(a[a1 + k]), bv, c1)
+                            c2 = std.simd.f32x8.fma(std.simd.f32x8.splat(a[a2 + k]), bv, c2)
+                            c3 = std.simd.f32x8.fma(std.simd.f32x8.splat(a[a3 + k]), bv, c3)
+                        }
+                        std.simd.f32x8.store_slice(c0, mut c_chunk, r0)
+                        std.simd.f32x8.store_slice(c1, mut c_chunk, r1)
+                        std.simd.f32x8.store_slice(c2, mut c_chunk, r2)
+                        std.simd.f32x8.store_slice(c3, mut c_chunk, r3)
+                        j = j + 8u64
+                    }
+                    // Register-hoisted scalar remainder columns (k-outer -> cache-friendly!)
+                    for k in k0..k1 {
+                        let b_row = k * n
+                        for jr in j..j1 {
+                            let bkj = b[b_row + jr]
+                            for r in i..(i + 4u64) {
+                                let c_idx = (r - row_start) * n + jr
+                                c_chunk[c_idx] = std.f32.fma(a[r * k_dim + k], bkj, c_chunk[c_idx])
+                            }
+                        }
+                    }
+                    i = i + 4u64
+                }
+                while i < i1 {
+                    let c_row = (i - row_start) * n
+                    let a_row = i * k_dim
+                    for k in k0..k1 {
+                        let aik = a[a_row + k]
+                        let b_row = k * n
+                        let vaik = std.simd.f32x8.splat(aik)
+                        let j = j0
+                        while j + 8u64 <= j1 {
+                            let vb = std.simd.f32x8.load_slice(b, b_row + j)
+                            let vc = std.simd.f32x8.load_slice(c_chunk, c_row + j)
+                            std.simd.f32x8.store_slice(std.simd.f32x8.fma(vaik, vb, vc), mut c_chunk, c_row + j)
+                            j = j + 8u64
+                        }
+                        while j < j1 {
+                            c_chunk[c_row + j] = std.f32.fma(aik, b[b_row + j], c_chunk[c_row + j])
+                            j = j + 1u64
+                        }
+                    }
+                    i = i + 1u64
+                }
+                j0 = j0 + bn
+            }
+            k0 = k0 + bk
+        }
+        i0 = i0 + bm
+    }
+}
+
+pub fn matmul_nn_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k_dim: u64, n: u64) {
+    matmul_nn_rows_f32(a, b, mut c, 0u64, m, k_dim, n)
+}
+
+pub fn matmul_nn_par_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k_dim: u64, n: u64) needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || m * k_dim * n < 200_000u64 || m < 16u64 {
+        matmul_nn_rows_f32(a, b, mut c, 0u64, m, k_dim, n)
+        return
+    }
+    let rows_per = ((m + w - 1u64) / w + 3u64) / 4u64 * 4u64
+    let chunk_len = rows_per * n
+    std.tasks.par_for_chunks_mut(mut c, chunk_len) { idx, mut chunk =>
+        let r0 = idx * rows_per
+        let r1 = r0 + chunk.len() / n
+        matmul_nn_rows_f32(a, b, mut chunk, r0, r1, k_dim, n)
+    }
+}
+
+pub fn matmul_nt_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k_dim: u64, n: u64) {
+    for i in 0u64..m {
+        let a_row = a[(i * k_dim)..((i + 1u64) * k_dim)]
+        let c_off = i * n
+        for j in 0u64..n {
+            c[c_off + j] = dot_f32(a_row, b[(j * k_dim)..((j + 1u64) * k_dim)])
+        }
+    }
+}
+
+pub fn matmul_tn_f32(a: [f32], b: [f32], mut c: [f32], m: u64, k_dim: u64, n: u64) {
+    zero_f32(mut c)
+    for k in 0u64..k_dim {
+        let a_row = k * m
+        let b_row = k * n
+        for i in 0u64..m {
+            let aki = a[a_row + i]
+            let vaki = std.simd.f32x8.splat(aki)
+            let c_row = i * n
+            let j: u64 = 0u64
+            while j + 8u64 <= n {
+                let vb = std.simd.f32x8.load_slice(b, b_row + j)
+                let vc = std.simd.f32x8.load_slice(c, c_row + j)
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(vaki, vb, vc), mut c, c_row + j)
+                j = j + 8u64
+            }
+            while j < n {
+                c[c_row + j] = std.f32.fma(aki, b[b_row + j], c[c_row + j])
+                j = j + 1u64
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pairwise distances (exact & parallel SIMD)
+// ============================================================================
+pub fn pairwise_sq_dist_f64(a: Matrix, b: Matrix) -> Matrix {
+    assert a.cols == b.cols
+    let m = a.rows
+    let n = b.rows
+    let d = a.cols
+    let out = Matrix.zeros(m, n)
+    for i in 0u64..m {
+        let ra = a.row(i)
+        let off = i * n
+        for j in 0u64..n {
+            out.data[off + j] = sq_dist_f64(ra, b.row(j))
+        }
+    }
+    let _ = d
+    out
+}
+
+pub fn pairwise_sq_dist_par_f64(a: Matrix, b: Matrix) -> Matrix needs { std.tasks.Tasks } {
+    assert a.cols == b.cols
+    let m = a.rows
+    let n = b.rows
+    let d = a.cols
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || m * n * d < 100_000u64 || m < 16u64 {
+        return pairwise_sq_dist_f64(a, b)
+    }
+    let out = Matrix.zeros(m, n)
+    let rows_per = (m + w - 1u64) / w
+    let chunk_len = rows_per * n
+    let av = a.view()
+    let bv = b.view()
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(), chunk_len) { idx, mut chunk =>
+        let r0 = idx * rows_per
+        let r_cnt = chunk.len() / n
+        for ii in 0u64..r_cnt {
+            let r_off = (r0 + ii) * d
+            let ra = av[r_off..(r_off + d)]
+            let c_off = ii * n
+            for j in 0u64..n {
+                let b_off = j * d
+                chunk[c_off + j] = sq_dist_f64(ra, bv[b_off..(b_off + d)])
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Linear Algebra: Cholesky, LU Solve, QR, Jacobi Symmetric Eig, Randomized SVD
+// ============================================================================
+pub fn cholesky(a: [f64], n: u64) -> Vec<f64> fails { SklearnError } {
+    let l: Vec<f64> = Vec.filled<f64>(n * n, 0.0f64)
+    for i in 0u64..n {
+        let row_i = i * n
+        for j in 0u64..(i + 1u64) {
+            let row_j = j * n
+            let s = a[row_i + j] - dot_f64(l.view_of()[row_i..(row_i + j)], l.view_of()[row_j..(row_j + j)])
+            if i == j {
+                if s <= 0.0f64 {
+                    fail sk_err("Matrix is not positive definite in Cholesky")
+                }
+                l[row_i + j] = std.f64.sqrt(s)
+            } else {
+                l[row_i + j] = s / l[row_j + j]
+            }
+        }
+    }
+    l
+}
+
+// Fast SIMD + parallel right-looking Cholesky for large SPD matrices (e.g. N >= 256)
+pub fn cholesky_par(a: [f64], n: u64) -> Vec<f64> needs { std.tasks.Tasks } fails { SklearnError } {
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || n < 256u64 {
+        return cholesky(a, n)?
+    }
+    let l: Vec<f64> = Vec.filled<f64>(n * n, 0.0f64)
+    for i in 0u64..n {
+        let row_i = i * n
+        for j in 0u64..i {
+            l[row_i + j] = a[row_i + j]
+        }
+        l[row_i + i] = a[row_i + i]
+    }
+    let bs: u64 = 64u64
+    let k0: u64 = 0u64
+    while k0 < n {
+        let k1 = std.num.min(k0 + bs, n)
+        let b = k1 - k0
+        // 1. Factor diagonal block L[k0:k1, k0:k1]
+        for i in k0..k1 {
+            let row_i = i * n
+            let d_val = l[row_i + i]
+            if d_val <= 0.0f64 {
+                fail sk_err("Matrix is not positive definite in cholesky_par")
+            }
+            let diag = std.f64.sqrt(d_val)
+            l[row_i + i] = diag
+            let inv_d = 1.0f64 / diag
+            for r in (i + 1u64)..k1 {
+                l[r * n + i] = l[r * n + i] * inv_d
+            }
+            for r in (i + 1u64)..k1 {
+                let lri = l[r * n + i]
+                let r_off = r * n
+                for c in (i + 1u64)..(r + 1u64) {
+                    l[r_off + c] = std.f64.fma(-lri, l[c * n + i], l[r_off + c])
+                }
+            }
+        }
+        // 2. Panel solve + 3. Parallel trailing rank-k update (only lower triangle!)
+        if k1 < n {
+            let rem = n - k1
+            let chunk_rows = (rem + w - 1u64) / w
+            // Copy small diagonal block so panel solve borrows no alias of `l`
+            let diag_blk: Vec<f64> = Vec.filled<f64>(b * b, 0.0f64)
+            for rr in 0u64..b {
+                let src = (k0 + rr) * n + k0
+                let dst = rr * b
+                for cc in 0u64..(rr + 1u64) { diag_blk[dst + cc] = l[src + cc] }
+            }
+            let dbv = diag_blk.view_of()
+            // Panel solve: L[k1:n, k0:k1] = L[k1:n, k0:k1] @ L[k0:k1, k0:k1]^-T
+            std.tasks.par_for_chunks_mut(mut l.items.slice_mut(k1 * n, n * n), chunk_rows * n) { _ci, mut pchunk =>
+                let r_cnt = pchunk.len() / n
+                for ii in 0u64..r_cnt {
+                    let r_off = ii * n
+                    for c in 0u64..b {
+                        let s = pchunk[r_off + k0 + c]
+                        let col_off = c * b
+                        for t in 0u64..c {
+                            s = std.f64.fma(-pchunk[r_off + k0 + t], dbv[col_off + t], s)
+                        }
+                        pchunk[r_off + k0 + c] = s / dbv[col_off + c]
+                    }
+                }
+            }
+            // Trailing update: L[r, c] -= dot(L[r, k0:k1], L[c, k0:k1]) for k1 <= c <= r < n
+            let panel: Vec<f64> = Vec.filled<f64>(rem * b, 0.0f64)
+            for rr in 0u64..rem {
+                let src = (k1 + rr) * n + k0
+                let dst = rr * b
+                for t in 0u64..b { panel[dst + t] = l[src + t] }
+            }
+            let pv = panel.view_of()
+            std.tasks.par_for_chunks_mut(mut l.items.slice_mut(k1 * n, n * n), chunk_rows * n) { ci, mut tchunk =>
+                let r_base = ci * chunk_rows
+                let r_cnt = tchunk.len() / n
+                for ii in 0u64..r_cnt {
+                    let r_rel = r_base + ii
+                    let r_abs = k1 + r_rel
+                    let p_r = pv[(r_rel * b)..((r_rel + 1u64) * b)]
+                    let t_off = ii * n
+                    for c_rel in 0u64..(r_rel + 1u64) {
+                        let c_abs = k1 + c_rel
+                        let p_c = pv[(c_rel * b)..((c_rel + 1u64) * b)]
+                        tchunk[t_off + c_abs] = tchunk[t_off + c_abs] - dot_f64(p_r, p_c)
+                    }
+                }
+            }
+        }
+        k0 = k1
+    }
+    l
+}
+
+pub fn cholesky_solve(l: [f64], n: u64, b: [f64]) -> Vec<f64> {
+    let y: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    for i in 0u64..n {
+        let s = b[i]
+        let row = i * n
+        for k in 0u64..i {
+            s = s - l[row + k] * y[k]
+        }
+        y[i] = s / l[row + i]
+    }
+    let x: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let ii = n
+    while ii > 0u64 {
+        let i = ii - 1u64
+        let s = y[i]
+        for k in (i + 1u64)..n {
+            s = s - l[k * n + i] * x[k]
+        }
+        x[i] = s / l[i * n + i]
+        ii = i
+    }
+    x
+}
+
+pub fn cholesky_solve_mat(l: [f64], n: u64, b: Matrix) -> Matrix {
+    let nrhs = b.cols
+    let x = Matrix.zeros(n, nrhs)
+    let col_b: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    for c in 0u64..nrhs {
+        for r in 0u64..n {
+            col_b[r] = b.data[r * nrhs + c]
+        }
+        let col_x = cholesky_solve(l, n, col_b.view_of())
+        for r in 0u64..n {
+            x.data[r * nrhs + c] = col_x[r]
+        }
+    }
+    x
+}
+
+pub fn cholesky_inv(l: [f64], n: u64) -> Matrix {
+    let inv = Matrix.zeros(n, n)
+    let e: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    for c in 0u64..n {
+        e[c] = 1.0f64
+        let col = cholesky_solve(l, n, e.view_of())
+        e[c] = 0.0f64
+        for r in 0u64..n {
+            inv.data[r * n + c] = col[r]
+        }
+    }
+    inv
+}
+
+pub fn log_det_from_cholesky(l: [f64], n: u64) -> f64 {
+    let s: f64 = 0.0f64
+    for i in 0u64..n {
+        s = s + std.f64.ln(l[i * n + i])
+    }
+    2.0f64 * s
+}
+
+// Cholesky with automatic tiny diagonal jitter fallback for near-singular matrices.
+pub fn cholesky_jitter(a: [f64], n: u64) -> Vec<f64> fails { SklearnError } {
+    let try_chol = try { cholesky(a, n)? }
+    match try_chol {
+        .Ok(l) => return l,
+        .Err(_) => {}
+    }
+    let work: Vec<f64> = a.to_vec()
+    let jitter: f64 = 1e-10f64
+    for _ in 0u64..8u64 {
+        for i in 0u64..n {
+            work[i * n + i] = a[i * n + i] + jitter
+        }
+        let r = try { cholesky(work.view_of(), n)? }
+        match r {
+            .Ok(l) => return l,
+            .Err(_) => {
+                jitter = jitter * 10.0f64
+            }
+        }
+    }
+    fail sk_err("Matrix is not positive definite even with jitter")
+}
+
+// Gaussian elimination with partial pivoting: solve A x = b (n x n).
+pub fn solve_linear(a_in: [f64], n: u64, b_in: [f64]) -> Vec<f64> fails { SklearnError } {
+    let a: Vec<f64> = a_in.to_vec()
+    let b: Vec<f64> = b_in.to_vec()
+    for k in 0u64..n {
+        let piv = k
+        let max_v = std.f64.abs(a[k * n + k])
+        for i in (k + 1u64)..n {
+            let v = std.f64.abs(a[i * n + k])
+            if v > max_v {
+                max_v = v
+                piv = i
+            }
+        }
+        if max_v < 1e-15f64 {
+            fail sk_err("Singular matrix in solve_linear")
+        }
+        if piv != k {
+            for j in k..n {
+                let tmp = a[k * n + j]
+                a[k * n + j] = a[piv * n + j]
+                a[piv * n + j] = tmp
+            }
+            let tb = b[k]
+            b[k] = b[piv]
+            b[piv] = tb
+        }
+        let diag = a[k * n + k]
+        for i in (k + 1u64)..n {
+            let factor = a[i * n + k] / diag
+            a[i * n + k] = 0.0f64
+            for j in (k + 1u64)..n {
+                a[i * n + j] = a[i * n + j] - factor * a[k * n + j]
+            }
+            b[i] = b[i] - factor * b[k]
+        }
+    }
+    let x: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let ii = n
+    while ii > 0u64 {
+        let i = ii - 1u64
+        let s = b[i]
+        for j in (i + 1u64)..n {
+            s = s - a[i * n + j] * x[j]
+        }
+        x[i] = s / a[i * n + i]
+        ii = i
+    }
+    x
+}
+
+// Thin QR via Modified Gram-Schmidt with reorthogonalization (A: m x n, m >= n)
+pub fn qr_thin(a: Matrix) -> (Matrix, Matrix) {
+    let m = a.rows
+    let n = a.cols
+    assert m >= n
+    let q = Matrix.clone_mat(a)
+    let r = Matrix.zeros(n, n)
+    let col_k: Vec<f64> = Vec.filled<f64>(m, 0.0f64)
+    let col_j: Vec<f64> = Vec.filled<f64>(m, 0.0f64)
+    for k in 0u64..n {
+        for i in 0u64..m {
+            col_k[i] = q.data[i * n + k]
+        }
+        // Reorthogonalize against previous columns (twice for numerical stability)
+        for _ in 0u64..2u64 {
+            for j in 0u64..k {
+                for i in 0u64..m {
+                    col_j[i] = q.data[i * n + j]
+                }
+                let proj = dot_f64(col_j.view_of(), col_k.view_of())
+                r.data[j * n + k] = r.data[j * n + k] + proj
+                for i in 0u64..m {
+                    col_k[i] = col_k[i] - proj * col_j[i]
+                }
+            }
+        }
+        let nrm = std.f64.sqrt(dot_f64(col_k.view_of(), col_k.view_of()))
+        r.data[k * n + k] = nrm
+        if nrm > 1e-14f64 {
+            let inv = 1.0f64 / nrm
+            for i in 0u64..m {
+                q.data[i * n + k] = col_k[i] * inv
+            }
+        } else {
+            for i in 0u64..m {
+                q.data[i * n + k] = 0.0f64
+            }
+        }
+    }
+    (q, r)
+}
+
+// Symmetric eigendecomposition via Jacobi rotations.
+// Returns (eigenvalues sorted descending, eigenvectors as columns of n x n matrix).
+pub fn eigh_jacobi(a_in: [f64], n: u64, max_sweeps: u64) -> (Vec<f64>, Matrix) {
+    let a: Vec<f64> = a_in.to_vec()
+    let v = Matrix.identity(n)
+    // Symmetrize
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let avg = 0.5f64 * (a[i * n + j] + a[j * n + i])
+            a[i * n + j] = avg
+            a[j * n + i] = avg
+        }
+    }
+    let tol: f64 = 1e-12f64
+    for _ in 0u64..max_sweeps {
+        let max_off: f64 = 0.0f64
+        for p in 0u64..n {
+            for q in (p + 1u64)..n {
+                let apq = std.f64.abs(a[p * n + q])
+                if apq > max_off {
+                    max_off = apq
+                }
+            }
+        }
+        if max_off < tol {
+            break
+        }
+        for p in 0u64..n {
+            for q in (p + 1u64)..n {
+                let apq = a[p * n + q]
+                if std.f64.abs(apq) < 1e-15f64 {
+                    continue
+                }
+                let app = a[p * n + p]
+                let aqq = a[q * n + q]
+                let tau = (aqq - app) / (2.0f64 * apq)
+                let t = if tau >= 0.0f64 {
+                    1.0f64 / (tau + std.f64.sqrt(1.0f64 + tau * tau))
+                } else {
+                    -1.0f64 / (-tau + std.f64.sqrt(1.0f64 + tau * tau))
+                }
+                let c = 1.0f64 / std.f64.sqrt(1.0f64 + t * t)
+                let s = t * c
+                a[p * n + p] = app - t * apq
+                a[q * n + q] = aqq + t * apq
+                a[p * n + q] = 0.0f64
+                a[q * n + p] = 0.0f64
+                for r in 0u64..n {
+                    if r != p && r != q {
+                        let arp = a[r * n + p]
+                        let arq = a[r * n + q]
+                        let np = c * arp - s * arq
+                        let nq = s * arp + c * arq
+                        a[r * n + p] = np
+                        a[p * n + r] = np
+                        a[r * n + q] = nq
+                        a[q * n + r] = nq
+                    }
+                }
+                for r in 0u64..n {
+                    let vrp = v.data[r * n + p]
+                    let vrq = v.data[r * n + q]
+                    v.data[r * n + p] = c * vrp - s * vrq
+                    v.data[r * n + q] = s * vrp + c * vrq
+                }
+            }
+        }
+    }
+    let evals: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        evals.push(a[i * n + i])
+    }
+    let order = argsort_f64_desc(evals.view_of())
+    let sorted_vals: Vec<f64> = Vec.with_capacity<f64>(n)
+    let sorted_vecs = Matrix.zeros(n, n)
+    for j in 0u64..n {
+        let src_col = order[j]
+        sorted_vals.push(evals[src_col])
+        for r in 0u64..n {
+            sorted_vecs.data[r * n + j] = v.data[r * n + src_col]
+        }
+    }
+    (sorted_vals, sorted_vecs)
+}
+
+// Randomized truncated SVD (Halko-Martinsson-Tropp)
+// Returns (U: [m, k], S: [k], Vt: [k, n]) where A ~ U @ diag(S) @ Vt
+pub fn svd_randomized(
+    a: Matrix, k: u64, oversample: u64, n_iter: u64, seed: u64,
+) -> (Matrix, Vec<f64>, Matrix) needs { std.tasks.Tasks } {
+    let m = a.rows
+    let n = a.cols
+    let r = std.num.min(k + oversample, std.num.min(m, n))
+    let rng = std.rand.seeded(seed)
+    let omega = Matrix.zeros(n, r)
+    for i in 0u64..(n * r) {
+        omega.data[i] = rng.normal()
+    }
+    let y = matmul_mat_par(a, omega)
+    let (q, _r0) = qr_thin(y)
+    let at = a.transpose()
+    for _ in 0u64..n_iter {
+        let z = matmul_mat_par(at, q)
+        let (qz, _rz) = qr_thin(z)
+        let y2 = matmul_mat_par(a, qz)
+        let (q2, _r2) = qr_thin(y2)
+        q = q2
+    }
+    // B = Q^T @ A  ([r, n])
+    let b = Matrix.zeros(r, n)
+    matmul_tn_f64(q.view(), a.view(), mut b.slice_mut(), r, m, n)
+    // Symmetric eigendecomposition of B @ B^T ([r, r])
+    let bbt = Matrix.zeros(r, r)
+    matmul_nt_par_f64(b.view(), b.view(), mut bbt.slice_mut(), r, n, r)
+    let (evals, evecs) = eigh_jacobi(bbt.view(), r, 60u64)
+    let k_use = std.num.min(k, r)
+    let s: Vec<f64> = Vec.with_capacity<f64>(k_use)
+    let e_sub = Matrix.zeros(r, k_use)
+    for j in 0u64..k_use {
+        let sv = if evals[j] > 0.0f64 { std.f64.sqrt(evals[j]) } else { 0.0f64 }
+        s.push(sv)
+        for i in 0u64..r {
+            e_sub.data[i * k_use + j] = evecs.data[i * r + j]
+        }
+    }
+    // U = Q @ e_sub ([m, k_use])
+    let u = matmul_mat_par(q, e_sub)
+    // Vt[j, :] = (e_sub[:, j]^T @ B) / s[j]
+    let vt = Matrix.zeros(k_use, n)
+    for j in 0u64..k_use {
+        if s[j] > 1e-12f64 {
+            let inv = 1.0f64 / s[j]
+            for col in 0u64..n {
+                let acc: f64 = 0.0f64
+                for i in 0u64..r {
+                    acc = std.f64.fma(e_sub.data[i * k_use + j], b.data[i * n + col], acc)
+                }
+                vt.data[j * n + col] = acc * inv
+            }
+        }
+    }
+    (u, s, vt)
+}
+
+// Truncated SVD choosing exact Gram-Jacobi for compact matrices and randomized SVD for large ones.
+pub fn svd_truncated(a: Matrix, k: u64, seed: u64) -> (Matrix, Vec<f64>, Matrix) needs { std.tasks.Tasks } {
+    let m = a.rows
+    let n = a.cols
+    let min_dim = std.num.min(m, n)
+    let k_use = std.num.min(k, min_dim)
+    if n <= 128u64 && n <= m {
+        let g = gram_xtx_par_f64(a.view(), m, n)
+        let (evals, v) = eigh_jacobi(g.view(), n, 80u64)
+        let s: Vec<f64> = Vec.with_capacity<f64>(k_use)
+        let vt = Matrix.zeros(k_use, n)
+        for j in 0u64..k_use {
+            let sv = if evals[j] > 0.0f64 { std.f64.sqrt(evals[j]) } else { 0.0f64 }
+            s.push(sv)
+            for c in 0u64..n {
+                vt.data[j * n + c] = v.data[c * n + j]
+            }
+        }
+        let v_sub = Matrix.zeros(n, k_use)
+        for r in 0u64..n {
+            for j in 0u64..k_use {
+                v_sub.data[r * k_use + j] = v.data[r * n + j]
+            }
+        }
+        let u = matmul_mat_par(a, v_sub)
+        for r in 0u64..m {
+            for j in 0u64..k_use {
+                if s[j] > 1e-12f64 {
+                    u.data[r * k_use + j] = u.data[r * k_use + j] / s[j]
+                } else {
+                    u.data[r * k_use + j] = 0.0f64
+                }
+            }
+        }
+        return (u, s, vt)
+    }
+    svd_randomized(a, k_use, 10u64, 3u64, seed)
+}
+
+// ============================================================================
+// Fast Sorting, Indexing, Quantiles & Utilities
+// ============================================================================
+priv fn insertion_sort_idx(vals: [f64], mut idx: [u64], lo: u64, hi: u64) {
+    for i in (lo + 1u64)..hi {
+        let key_idx = idx[i]
+        let key_val = vals[key_idx]
+        let j = i
+        while j > lo && vals[idx[j - 1u64]] > key_val {
+            idx[j] = idx[j - 1u64]
+            j = j - 1u64
+        }
+        idx[j] = key_idx
+    }
+}
+
+priv fn qsort_idx(vals: [f64], mut idx: [u64], lo: u64, hi: u64) {
+    let stack_lo: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    let stack_hi: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    if hi <= lo + 1u64 {
+        return
+    }
+    stack_lo.push(lo)
+    stack_hi.push(hi)
+    while !stack_lo.is_empty() {
+        let l = stack_lo.pop() catch { _ => 0u64 }
+        let h = stack_hi.pop() catch { _ => 0u64 }
+        if h <= l + 1u64 {
+            continue
+        }
+        if h - l <= 24u64 {
+            insertion_sort_idx(vals, mut idx, l, h)
+            continue
+        }
+        // Median-of-three pivot
+        let mid = l + (h - l) / 2u64
+        let last = h - 1u64
+        let vl = vals[idx[l]]
+        let vm = vals[idx[mid]]
+        let vr = vals[idx[last]]
+        let piv_i = if (vl <= vm && vm <= vr) || (vr <= vm && vm <= vl) {
+            mid
+        } else if (vm <= vl && vl <= vr) || (vr <= vl && vl <= vm) {
+            l
+        } else {
+            last
+        }
+        let piv_val = vals[idx[piv_i]]
+        // Move pivot to last
+        let tmp_p = idx[piv_i]
+        idx[piv_i] = idx[last]
+        idx[last] = tmp_p
+        let i = l
+        let j = l
+        while j < last {
+            if vals[idx[j]] < piv_val {
+                let t = idx[i]
+                idx[i] = idx[j]
+                idx[j] = t
+                i = i + 1u64
+            }
+            j = j + 1u64
+        }
+        let t2 = idx[i]
+        idx[i] = idx[last]
+        idx[last] = t2
+        // Push larger side first to keep stack small
+        let left_len = i - l
+        let right_len = h - (i + 1u64)
+        if left_len > right_len {
+            if left_len > 1u64 {
+                stack_lo.push(l)
+                stack_hi.push(i)
+            }
+            if right_len > 1u64 {
+                stack_lo.push(i + 1u64)
+                stack_hi.push(h)
+            }
+        } else {
+            if right_len > 1u64 {
+                stack_lo.push(i + 1u64)
+                stack_hi.push(h)
+            }
+            if left_len > 1u64 {
+                stack_lo.push(l)
+                stack_hi.push(i)
+            }
+        }
+    }
+}
+
+pub fn sort_idx_by_f64(vals: [f64], mut idx: [u64]) {
+    qsort_idx(vals, mut idx, 0u64, idx.len())
+}
+
+pub fn argsort_f64(vals: [f64]) -> Vec<u64> {
+    let n = vals.len()
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        idx.push(i)
+    }
+    sort_idx_by_f64(vals, mut idx.items.slice_mut(0u64, n))
+    idx
+}
+
+pub fn argsort_f64_desc(vals: [f64]) -> Vec<u64> {
+    let idx = argsort_f64(vals)
+    let n = idx.len()
+    let i: u64 = 0u64
+    let j = n
+    while i + 1u64 < j {
+        let r = j - 1u64
+        let t = idx[i]
+        idx[i] = idx[r]
+        idx[r] = t
+        i = i + 1u64
+        j = r
+    }
+    idx
+}
+
+pub fn sort_f64(mut xs: [f64]) {
+    let n = xs.len()
+    if n <= 1u64 {
+        return
+    }
+    let stack_lo: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    let stack_hi: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    stack_lo.push(0u64)
+    stack_hi.push(n)
+    while !stack_lo.is_empty() {
+        let l = stack_lo.pop() catch { _ => 0u64 }
+        let h = stack_hi.pop() catch { _ => 0u64 }
+        if h <= l + 1u64 {
+            continue
+        }
+        if h - l <= 24u64 {
+            for i in (l + 1u64)..h {
+                let key = xs[i]
+                let j = i
+                while j > l && xs[j - 1u64] > key {
+                    xs[j] = xs[j - 1u64]
+                    j = j - 1u64
+                }
+                xs[j] = key
+            }
+            continue
+        }
+        let mid = l + (h - l) / 2u64
+        let last = h - 1u64
+        let vl = xs[l]
+        let vm = xs[mid]
+        let vr = xs[last]
+        let piv_i = if (vl <= vm && vm <= vr) || (vr <= vm && vm <= vl) {
+            mid
+        } else if (vm <= vl && vl <= vr) || (vr <= vl && vl <= vm) {
+            l
+        } else {
+            last
+        }
+        let piv = xs[piv_i]
+        xs[piv_i] = xs[last]
+        xs[last] = piv
+        let i = l
+        let j = l
+        while j < last {
+            if xs[j] < piv {
+                let t = xs[i]
+                xs[i] = xs[j]
+                xs[j] = t
+                i = i + 1u64
+            }
+            j = j + 1u64
+        }
+        let t2 = xs[i]
+        xs[i] = xs[last]
+        xs[last] = t2
+        let left_len = i - l
+        let right_len = h - (i + 1u64)
+        if left_len > right_len {
+            if left_len > 1u64 {
+                stack_lo.push(l)
+                stack_hi.push(i)
+            }
+            if right_len > 1u64 {
+                stack_lo.push(i + 1u64)
+                stack_hi.push(h)
+            }
+        } else {
+            if right_len > 1u64 {
+                stack_lo.push(i + 1u64)
+                stack_hi.push(h)
+            }
+            if left_len > 1u64 {
+                stack_lo.push(l)
+                stack_hi.push(i)
+            }
+        }
+    }
+}
+
+pub fn quantile_sorted(sorted: [f64], q: f64) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    if n == 1u64 {
+        return sorted[0u64]
+    }
+    let pos = std.f64.clamp(q, 0.0f64, 1.0f64) * (n - 1u64).to_f64()
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = std.num.min(lo + 1u64, n - 1u64)
+    let frac = pos - lo.to_f64()
+    sorted[lo] * (1.0f64 - frac) + sorted[hi] * frac
+}
+
+pub fn median_slice(xs: [f64]) -> f64 {
+    if xs.len() == 0u64 {
+        return 0.0f64
+    }
+    let copy: Vec<f64> = xs.to_vec()
+    sort_f64(mut copy.items.slice_mut(0u64, copy.len()))
+    quantile_sorted(copy.view_of(), 0.5f64)
+}
+
+pub fn unique_u64(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let seen: Set<u64> = Set.new<u64>()
+    for i in 0u64..xs.len() {
+        if seen.insert(xs[i]) {
+            out.push(xs[i])
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn num_classes(y: [u64]) -> u64 {
+    if y.len() == 0u64 {
+        return 0u64
+    }
+    let mx: u64 = 0u64
+    for i in 0u64..y.len() {
+        if y[i] > mx {
+            mx = y[i]
+        }
+    }
+    mx + 1u64
+}
+
+pub fn pow_f64(base: f64, exp: u64) -> f64 {
+    let acc: f64 = 1.0f64
+    let b = base
+    let e = exp
+    while e > 0u64 {
+        if (e & 1u64) == 1u64 {
+            acc = acc * b
+        }
+        b = b * b
+        e = e >> 1u64
+    }
+    acc
+}

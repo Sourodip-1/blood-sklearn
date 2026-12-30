@@ -1,0 +1,294 @@
+namespace examples
+
+priv fn eval_real_datasets() needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, sklearn.SklearnError } {
+    std.sys.Stdio.write_out("=== REAL DATASET VERIFICATION (exact sklearn binary exports) ===\n")?
+    let base = "scripts/data"
+
+    // 1. Breast Cancer (569 x 30, binary)
+    let (bc_x, bc_y) = sklearn.load_classif_bin("$base/breast_cancer.bin")?
+    let (bc_xtr, bc_xte, bc_ytr, bc_yte) = sklearn.train_test_split_cls(bc_x, bc_y.view_of(), 0.2f64, 42u64)
+    let sc_bc = sklearn.StandardScaler.new()
+    let bc_tr_s = sc_bc.fit_transform(bc_xtr)
+    let bc_te_s = sc_bc.transform(bc_xte)
+
+    let lr_bc = sklearn.LogisticRegression.new(1.0f64, 200u64, 1e-4f64)
+    lr_bc.fit(bc_tr_s, bc_ytr.view_of())
+    let p_lr = lr_bc.predict(bc_te_s)
+    let pr_lr = lr_bc.predict_proba(bc_te_s)
+    let pos_p: Vec<f64> = Vec.with_capacity<f64>(pr_lr.rows)
+    for i in 0u64..pr_lr.rows { pos_p.push(pr_lr.get(i, 1u64)) }
+    std.sys.Stdio.write_out("VERIFY breast_cancer logreg acc=${sklearn.accuracy_score(bc_yte.view_of(), p_lr.view_of())} auc=${sklearn.roc_auc_score(bc_yte.view_of(), pos_p.view_of())}\n")?
+
+    let rf_bc = sklearn.RandomForestClassifier.new(100u64, 12u64, 42u64)
+    rf_bc.fit(bc_xtr, bc_ytr.view_of())
+    std.sys.Stdio.write_out("VERIFY breast_cancer rf acc=${sklearn.accuracy_score(bc_yte.view_of(), rf_bc.predict(bc_xte).view_of())}\n")?
+
+    let hgb_bc = sklearn.HistGradientBoostingClassifier.new(100u64, 0.1f64, 6u64, 15u64)
+    hgb_bc.min_samples_leaf = 10u64
+    hgb_bc.fit(bc_xtr, bc_ytr.view_of())
+    std.sys.Stdio.write_out("VERIFY breast_cancer histgbt acc=${sklearn.accuracy_score(bc_yte.view_of(), hgb_bc.predict(bc_xte).view_of())}\n")?
+
+    let svc_bc = sklearn.SVC.new(1.0f64, .Rbf, -1.0f64)
+    svc_bc.fit(bc_tr_s, bc_ytr.view_of())
+    std.sys.Stdio.write_out("VERIFY breast_cancer svc_rbf acc=${sklearn.accuracy_score(bc_yte.view_of(), svc_bc.predict(bc_te_s).view_of())}\n")?
+
+    let gnb_bc = sklearn.GaussianNB.new(1e-9f64)
+    gnb_bc.fit(bc_xtr, bc_ytr.view_of())
+    std.sys.Stdio.write_out("VERIFY breast_cancer gnb acc=${sklearn.accuracy_score(bc_yte.view_of(), gnb_bc.predict(bc_xte).view_of())}\n")?
+
+    let lda_bc = sklearn.LinearDiscriminantAnalysis.new(0.05f64)
+    lda_bc.fit(bc_tr_s, bc_ytr.view_of())?
+    std.sys.Stdio.write_out("VERIFY breast_cancer lda acc=${sklearn.accuracy_score(bc_yte.view_of(), lda_bc.predict(bc_te_s).view_of())}\n")?
+
+    let cv_scores = sklearn.cross_val_logreg(bc_x, bc_y.view_of(), 5u64, 1.0f64, 42u64)
+    std.sys.Stdio.write_out("VERIFY breast_cancer cv5_logreg mean_acc=${sklearn.mean_f64(cv_scores.view_of())}\n")?
+
+    // 2. Wine (178 x 13, 3 classes)
+    let (w_x, w_y) = sklearn.load_classif_bin("$base/wine.bin")?
+    let (w_xtr, w_xte, w_ytr, w_yte) = sklearn.train_test_split_cls(w_x, w_y.view_of(), 0.25f64, 42u64)
+    let sc_w = sklearn.StandardScaler.new()
+    let w_tr_s = sc_w.fit_transform(w_xtr)
+    let w_te_s = sc_w.transform(w_xte)
+    let pipe_w = sklearn.ScalerPcaLogReg.new(6u64, 1.0f64, 200u64)
+    pipe_w.fit(w_xtr, w_ytr.view_of())
+    std.sys.Stdio.write_out("VERIFY wine pipe_scaler_pca_lr acc=${sklearn.accuracy_score(w_yte.view_of(), pipe_w.predict(w_xte).view_of())}\n")?
+    let knn_w = sklearn.KNeighborsClassifier.new(5u64, true)
+    knn_w.fit(w_tr_s, w_ytr.view_of())
+    std.sys.Stdio.write_out("VERIFY wine knn acc=${sklearn.accuracy_score(w_yte.view_of(), knn_w.predict(w_te_s).view_of())}\n")?
+    let km_w = sklearn.KMeans.new(3u64, 100u64, 10u64, 42u64)
+    km_w.fit(sc_w.fit_transform(w_x))
+    std.sys.Stdio.write_out("VERIFY wine kmeans ari=${sklearn.adjusted_rand_score(w_y.view_of(), km_w.labels.view_of())}\n")?
+
+    // 3. Digits (1797 x 64, 10 classes)
+    let (d_x, d_y) = sklearn.load_classif_bin("$base/digits.bin")?
+    let (d_xtr, d_xte, d_ytr, d_yte) = sklearn.train_test_split_cls(d_x, d_y.view_of(), 0.2f64, 42u64)
+    let sc_d = sklearn.StandardScaler.new()
+    let d_tr_s = sc_d.fit_transform(d_xtr)
+    let d_te_s = sc_d.transform(d_xte)
+
+    let lr_d = sklearn.LogisticRegression.new(1.0f64, 200u64, 1e-4f64)
+    lr_d.fit(d_tr_s, d_ytr.view_of())
+    std.sys.Stdio.write_out("VERIFY digits logreg acc=${sklearn.accuracy_score(d_yte.view_of(), lr_d.predict(d_te_s).view_of())}\n")?
+
+    let rf_d = sklearn.RandomForestClassifier.new(100u64, 16u64, 42u64)
+    rf_d.fit(d_xtr, d_ytr.view_of())
+    std.sys.Stdio.write_out("VERIFY digits rf acc=${sklearn.accuracy_score(d_yte.view_of(), rf_d.predict(d_xte).view_of())}\n")?
+
+    let mlp_d = sklearn.MLPClassifier.new(128u64, 64u64, 40u64, 0.003f32, 42u64)
+    mlp_d.fit(d_tr_s, d_ytr.view_of())
+    std.sys.Stdio.write_out("VERIFY digits mlp acc=${sklearn.accuracy_score(d_yte.view_of(), mlp_d.predict(d_te_s).view_of())}\n")?
+
+    let knn_d = sklearn.KNeighborsClassifier.new(5u64, true)
+    knn_d.fit(d_xtr, d_ytr.view_of())
+    std.sys.Stdio.write_out("VERIFY digits knn acc=${sklearn.accuracy_score(d_yte.view_of(), knn_d.predict(d_xte).view_of())}\n")?
+
+    let pca_d = sklearn.PCA.new(10u64)
+    pca_d.fit(d_x, 42u64)
+    let ev_sum: f64 = 0.0f64
+    for j in 0u64..10u64 { ev_sum = ev_sum + pca_d.explained_variance_ratio[j] }
+    std.sys.Stdio.write_out("VERIFY digits pca10 evr_sum=$ev_sum evr0=${pca_d.explained_variance_ratio[0u64]}\n")?
+
+    // 4. Diabetes (442 x 10, regression)
+    let (db_x, db_y) = sklearn.load_reg_bin("$base/diabetes.bin")?
+    let (db_xtr, db_xte, db_ytr, db_yte) = sklearn.train_test_split_reg(db_x, db_y.view_of(), 0.2f64, 42u64)
+    let rg_db = sklearn.Ridge.new(0.1f64, true)
+    rg_db.fit(db_xtr, db_ytr.view_of())?
+    let p_rg = rg_db.predict(db_xte)
+    std.sys.Stdio.write_out("VERIFY diabetes ridge r2=${sklearn.r2_score(db_yte.view_of(), p_rg.view_of())} rmse=${sklearn.root_mean_squared_error(db_yte.view_of(), p_rg.view_of())}\n")?
+
+    let br_db = sklearn.BayesianRidge.new(50u64)
+    br_db.fit(db_xtr, db_ytr.view_of())?
+    let p_br = br_db.predict(db_xte)
+    std.sys.Stdio.write_out("VERIFY diabetes bayesian_ridge r2=${sklearn.r2_score(db_yte.view_of(), p_br.view_of())}\n")?
+}
+
+priv fn run_benchmarks() needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, sklearn.SklearnError } {
+    std.sys.Stdio.write_out("=== COMPLEX ML BENCHMARKS (pure Blood, workers=${std.tasks.Tasks.width()}) ===\n")?
+    let base = "scripts/data"
+
+    // 1. HistGradientBoostingClassifier (20k x 32, 100 trees, depth=6, leaves=31)
+    let (hc_x, hc_y) = sklearn.load_classif_bin("$base/bench_histgbt_cls.bin")?
+    let (hc_xtr, hc_xte, hc_ytr, hc_yte) = sklearn.train_test_split_cls(hc_x, hc_y.view_of(), 0.2f64, 42u64)
+    let t0 = std.perf.now_ns()
+    let hgb_c = sklearn.HistGradientBoostingClassifier.new(100u64, 0.1f64, 6u64, 31u64)
+    hgb_c.fit(hc_xtr, hc_ytr.view_of())
+    let t1 = std.perf.now_ns()
+    let hgb_cp = hgb_c.predict(hc_xte)
+    let t2 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH histgbt_cls fit_ms=${sklearn.ms_since(t0, t1)} pred_ms=${sklearn.ms_since(t1, t2)} acc=${sklearn.accuracy_score(hc_yte.view_of(), hgb_cp.view_of())}\n")?
+
+    // 2. HistGradientBoostingRegressor (25k x 20, 100 trees, depth=6, leaves=31)
+    let (hr_x, hr_y) = sklearn.load_reg_bin("$base/bench_histgbt_reg.bin")?
+    let (hr_xtr, hr_xte, hr_ytr, hr_yte) = sklearn.train_test_split_reg(hr_x, hr_y.view_of(), 0.2f64, 42u64)
+    let t3 = std.perf.now_ns()
+    let hgb_r = sklearn.HistGradientBoostingRegressor.new(100u64, 0.1f64, 6u64, 31u64)
+    hgb_r.fit(hr_xtr, hr_ytr.view_of())
+    let t4 = std.perf.now_ns()
+    let hgb_rp = hgb_r.predict(hr_xte)
+    let t5 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH histgbt_reg fit_ms=${sklearn.ms_since(t3, t4)} pred_ms=${sklearn.ms_since(t4, t5)} r2=${sklearn.r2_score(hr_yte.view_of(), hgb_rp.view_of())}\n")?
+
+    // 3. RandomForestClassifier (10k x 24, 3 classes, 60 trees, depth=12)
+    let (rf_x, rf_y) = sklearn.load_classif_bin("$base/bench_rf_cls.bin")?
+    let (rf_xtr, rf_xte, rf_ytr, rf_yte) = sklearn.train_test_split_cls(rf_x, rf_y.view_of(), 0.2f64, 42u64)
+    let t6 = std.perf.now_ns()
+    let rf = sklearn.RandomForestClassifier.new(60u64, 12u64, 42u64)
+    rf.fit(rf_xtr, rf_ytr.view_of())
+    let t7 = std.perf.now_ns()
+    let rf_p = rf.predict(rf_xte)
+    let t8 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH random_forest fit_ms=${sklearn.ms_since(t6, t7)} pred_ms=${sklearn.ms_since(t7, t8)} acc=${sklearn.accuracy_score(rf_yte.view_of(), rf_p.view_of())}\n")?
+
+    // 4. ExtraTreesClassifier (10k x 24, 3 classes, 60 trees, depth=14)
+    let t6e = std.perf.now_ns()
+    let et = sklearn.RandomForestClassifier.new(60u64, 14u64, 42u64)
+    et.extra_trees = true
+    et.fit(rf_xtr, rf_ytr.view_of())
+    let t7e = std.perf.now_ns()
+    let et_p = et.predict(rf_xte)
+    let t8e = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH extra_trees fit_ms=${sklearn.ms_since(t6e, t7e)} pred_ms=${sklearn.ms_since(t7e, t8e)} acc=${sklearn.accuracy_score(rf_yte.view_of(), et_p.view_of())}\n")?
+
+    // 5. LogisticRegression L-BFGS (50k x 64)
+    let (lr_x, lr_y) = sklearn.load_classif_bin("$base/bench_logreg.bin")?
+    let (lr_xtr, lr_xte, lr_ytr, lr_yte) = sklearn.train_test_split_cls(lr_x, lr_y.view_of(), 0.2f64, 42u64)
+    let sc_lr = sklearn.StandardScaler.new()
+    let lr_trs = sc_lr.fit_transform(lr_xtr)
+    let lr_tes = sc_lr.transform(lr_xte)
+    let t9 = std.perf.now_ns()
+    let lr = sklearn.LogisticRegression.new(1.0f64, 100u64, 1e-4f64)
+    lr.fit(lr_trs, lr_ytr.view_of())
+    let t10 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH logreg_lbfgs fit_ms=${sklearn.ms_since(t9, t10)} acc=${sklearn.accuracy_score(lr_yte.view_of(), lr.predict(lr_tes).view_of())}\n")?
+
+    // 6. Ridge Regression (80k x 128)
+    let (rg_x, rg_y) = sklearn.load_reg_bin("$base/bench_ridge.bin")?
+    let (rg_xtr, rg_xte, rg_ytr, rg_yte) = sklearn.train_test_split_reg(rg_x, rg_y.view_of(), 0.2f64, 42u64)
+    let t11 = std.perf.now_ns()
+    let rg = sklearn.Ridge.new(1.0f64, true)
+    rg.fit(rg_xtr, rg_ytr.view_of())?
+    let t12 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH ridge fit_ms=${sklearn.ms_since(t11, t12)} r2=${sklearn.r2_score(rg_yte.view_of(), rg.predict(rg_xte).view_of())}\n")?
+
+    // 7. KMeans (40k x 32, K=16, n_init=1, max_iter=30)
+    let (km_x, km_y) = sklearn.load_classif_bin("$base/bench_kmeans.bin")?
+    let t13 = std.perf.now_ns()
+    let km = sklearn.KMeans.new(16u64, 30u64, 1u64, 42u64)
+    km.fit(km_x)
+    let t14 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH kmeans fit_ms=${sklearn.ms_since(t13, t14)} iters=${km.n_iter} inertia=${km.inertia} ari=${sklearn.adjusted_rand_score(km_y.view_of(), km.labels.view_of())}\n")?
+    let km3 = sklearn.KMeans.new(16u64, 30u64, 3u64, 7u64)
+    km3.fit(km_x)
+    std.sys.Stdio.write_out("VERIFY kmeans_ninit3 inertia=${km3.inertia} ari=${sklearn.adjusted_rand_score(km_y.view_of(), km3.labels.view_of())}\n")?
+
+    // 8. PCA (50k x 64, K=16)
+    let (p_x, _) = sklearn.load_classif_bin("$base/bench_pca.bin")?
+    let t15 = std.perf.now_ns()
+    let pca = sklearn.PCA.new(16u64)
+    let _pz = pca.fit_transform(p_x, 42u64)
+    let t16 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH pca fit_ms=${sklearn.ms_since(t15, t16)} ev0=${pca.explained_variance[0u64]}\n")?
+
+    // 9. KNN (4k train, 1k query, D=32, K=7)
+    let (kn_x, kn_y) = sklearn.load_classif_bin("$base/bench_knn.bin")?
+    let (kn_xtr, kn_xte, kn_ytr, kn_yte) = sklearn.train_test_split_cls(kn_x, kn_y.view_of(), 0.2f64, 42u64)
+    let knn = sklearn.KNeighborsClassifier.new(7u64, false)
+    knn.fit(kn_xtr, kn_ytr.view_of())
+    let t17 = std.perf.now_ns()
+    let kn_p = knn.predict(kn_xte)
+    let t18 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH knn pred_ms=${sklearn.ms_since(t17, t18)} acc=${sklearn.accuracy_score(kn_yte.view_of(), kn_p.view_of())}\n")?
+
+    // 10. GaussianMixture EM (10k x 16, K=8, diag)
+    let (gm_x, gm_y) = sklearn.load_classif_bin("$base/bench_gmm.bin")?
+    let t19 = std.perf.now_ns()
+    let gmm = sklearn.GaussianMixture.new(8u64, .Diag, 30u64, 42u64)
+    gmm.fit(gm_x)?
+    let gmm_p = gmm.predict(gm_x)?
+    let t20 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH gmm_diag fit_ms=${sklearn.ms_since(t19, t20)} ari=${sklearn.adjusted_rand_score(gm_y.view_of(), gmm_p.view_of())}\n")?
+
+    // 11. MLPClassifier (16k x 64, H=128, C=10, batch=128, 12 epochs)
+    let (ml_x, ml_y) = sklearn.load_classif_bin("$base/bench_mlp.bin")?
+    let (ml_xtr, ml_xte, ml_ytr, ml_yte) = sklearn.train_test_split_cls(ml_x, ml_y.view_of(), 0.2f64, 42u64)
+    let t21 = std.perf.now_ns()
+    let mlp = sklearn.MLPClassifier.new(128u64, 128u64, 12u64, 0.003f32, 42u64)
+    mlp.fit(ml_xtr, ml_ytr.view_of())
+    let t22 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH mlp_cpu fit_ms=${sklearn.ms_since(t21, t22)} acc=${sklearn.accuracy_score(ml_yte.view_of(), mlp.predict(ml_xte).view_of())}\n")?
+
+    // 12. KernelRidge RBF (1500 x 20)
+    let (kr_x, kr_y) = sklearn.load_reg_bin("$base/bench_krr.bin")?
+    let (kr_xtr, kr_xte, kr_ytr, kr_yte) = sklearn.train_test_split_reg(kr_x, kr_y.view_of(), 0.2f64, 42u64)
+    let t23 = std.perf.now_ns()
+    let krr = sklearn.KernelRidge.new(0.1f64, .Rbf, 0.05f64)
+    krr.fit(kr_xtr, kr_ytr.view_of())?
+    let t24 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH kernel_ridge fit_ms=${sklearn.ms_since(t23, t24)} r2=${sklearn.r2_score(kr_yte.view_of(), krr.predict(kr_xte).view_of())}\n")?
+
+    // 13. SVC RBF (600 moons)
+    let (sv_x, sv_y) = sklearn.load_classif_bin("$base/bench_svc.bin")?
+    let (sv_xtr, sv_xte, sv_ytr, sv_yte) = sklearn.train_test_split_cls(sv_x, sv_y.view_of(), 0.2f64, 42u64)
+    let t25 = std.perf.now_ns()
+    let svc = sklearn.SVC.new(2.0f64, .Rbf, 2.0f64)
+    svc.fit(sv_xtr, sv_ytr.view_of())
+    let t26 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH svc_rbf fit_ms=${sklearn.ms_since(t25, t26)} acc=${sklearn.accuracy_score(sv_yte.view_of(), svc.predict(sv_xte).view_of())}\n")?
+
+    // 14. Lasso coordinate descent (8k x 100)
+    let (la_x, la_y) = sklearn.load_reg_bin("$base/bench_lasso.bin")?
+    let (la_xtr, la_xte, la_ytr, la_yte) = sklearn.train_test_split_reg(la_x, la_y.view_of(), 0.2f64, 42u64)
+    let t27 = std.perf.now_ns()
+    let lasso = sklearn.Lasso.new(0.5f64, 100u64, 1e-4f64)
+    lasso.fit(la_xtr, la_ytr.view_of())
+    let t28 = std.perf.now_ns()
+    std.sys.Stdio.write_out("BENCH lasso fit_ms=${sklearn.ms_since(t27, t28)} r2=${sklearn.r2_score(la_yte.view_of(), lasso.predict(la_xte).view_of())}\n")?
+
+    // 15. IsolationForest (10k x 24, 100 trees, max_samples=256)
+    let t29 = std.perf.now_ns()
+    let iso = sklearn.IsolationForest.new(100u64, 256u64, 42u64)
+    iso.fit(rf_x)
+    let t30 = std.perf.now_ns()
+    let isc = iso.anomaly_scores(rf_xte)
+    std.sys.Stdio.write_out("BENCH isolation_forest fit_ms=${sklearn.ms_since(t29, t30)} mean_score=${sklearn.mean_f64(isc.view_of())}\n")?
+    // Verify IsolationForest genuinely catches injected anomalies (AUC check)
+    let iso_test = sklearn.Matrix.zeros(220u64, 4u64)
+    let iso_lbl: Vec<u64> = Vec.with_capacity<u64>(220u64)
+    let rng_i = std.rand.seeded(99u64)
+    for r in 0u64..200u64 {
+        for c in 0u64..4u64 { iso_test.set(r, c, rng_i.normal()) }
+        iso_lbl.push(0u64)
+    }
+    for r in 200u64..220u64 {
+        for c in 0u64..4u64 { iso_test.set(r, c, rng_i.normal() + 6.0f64) }
+        iso_lbl.push(1u64)
+    }
+    let iso_v = sklearn.IsolationForest.new(100u64, 128u64, 42u64)
+    iso_v.fit(iso_test)
+    let iso_s = iso_v.anomaly_scores(iso_test)
+    std.sys.Stdio.write_out("VERIFY isolation_forest outlier_auc=${sklearn.roc_auc_score(iso_lbl.view_of(), iso_s.view_of())}\n")?
+
+    // 16. Exact sequential-split parity checks (identical rows in Blood & Python!)
+    let (bc_x2, bc_y2) = sklearn.load_classif_bin("$base/breast_cancer.bin")?
+    let bc_tr_x = bc_x2.slice_rows(0u64, 455u64)
+    let bc_te_x = bc_x2.slice_rows(455u64, 569u64)
+    let sc_p = sklearn.StandardScaler.new()
+    let bc_trs = sc_p.fit_transform(bc_tr_x)
+    let bc_tes = sc_p.transform(bc_te_x)
+    let lr_p = sklearn.LogisticRegression.new(1.0f64, 200u64, 1e-4f64)
+    lr_p.fit(bc_trs, bc_y2.view_of()[0u64..455u64])
+    std.sys.Stdio.write_out("PARITY breast_cancer_seq logreg acc=${sklearn.accuracy_score(bc_y2.view_of()[455u64..569u64], lr_p.predict(bc_tes).view_of())} w0=${lr_p.weights.get(0u64, 0u64)} b0=${lr_p.biases[0u64]}\n")?
+
+    let (db_x2, db_y2) = sklearn.load_reg_bin("$base/diabetes.bin")?
+    let rg_p = sklearn.Ridge.new(0.1f64, true)
+    rg_p.fit(db_x2.slice_rows(0u64, 353u64), db_y2.view_of()[0u64..353u64])?
+    let pr_p = rg_p.predict(db_x2.slice_rows(353u64, 442u64))
+    std.sys.Stdio.write_out("PARITY diabetes_seq ridge r2=${sklearn.r2_score(db_y2.view_of()[353u64..442u64], pr_p.view_of())} w0=${rg_p.coef[0u64]} b=${rg_p.intercept}\n")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, sklearn.SklearnError } {
+    provide { std.tasks.PoolTasks } {
+        eval_real_datasets()?
+        run_benchmarks()?
+    }
+}

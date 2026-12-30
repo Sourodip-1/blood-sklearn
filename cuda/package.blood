@@ -1,0 +1,12 @@
+Package {
+    name: "cuda"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["bcuda_*"]
+        linux: Link {
+            c_sources: ["csrc/blood_cuda_shim.c"]
+            c_flags: ["-O2", "-fPIC"]
+            libs: ["cuda", "dl"]
+        }
+    }
+}

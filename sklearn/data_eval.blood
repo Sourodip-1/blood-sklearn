@@ -1,0 +1,570 @@
+namespace sklearn
+
+// ============================================================================
+// Synthetic Dataset Generators
+// ============================================================================
+pub fn make_blobs(
+    n_samples: u64, n_features: u64, n_centers: u64, cluster_std: f64, seed: u64,
+) -> (Matrix, Vec<u64>, Matrix) {
+    let rng = std.rand.seeded(seed)
+    let centers = Matrix.zeros(n_centers, n_features)
+    for k in 0u64..n_centers {
+        for j in 0u64..n_features {
+            centers.data[k * n_features + j] = rng.range_f64(-10.0f64, 10.0f64)
+        }
+    }
+    let x = Matrix.zeros(n_samples, n_features)
+    let y: Vec<u64> = Vec.with_capacity<u64>(n_samples)
+    for i in 0u64..n_samples {
+        let c = i % n_centers
+        y.push(c)
+        let x_off = i * n_features
+        let c_off = c * n_features
+        for j in 0u64..n_features {
+            x.data[x_off + j] = centers.data[c_off + j] + rng.normal() * cluster_std
+        }
+    }
+    (x, y, centers)
+}
+
+pub fn make_classification(
+    n_samples: u64, n_features: u64, n_informative: u64, n_classes: u64, class_sep: f64, seed: u64,
+) -> (Matrix, Vec<u64>) {
+    let rng = std.rand.seeded(seed)
+    let n_inf = std.num.min(n_informative, n_features)
+    let prototypes = Matrix.zeros(n_classes, n_inf)
+    for c in 0u64..n_classes {
+        for j in 0u64..n_inf {
+            let sign = if rng.unit() > 0.5f64 { 1.0f64 } else { -1.0f64 }
+            prototypes.data[c * n_inf + j] = sign * class_sep + rng.normal() * 0.5f64
+        }
+    }
+    // Random linear mixing matrix for informative features
+    let mix = Matrix.zeros(n_inf, n_inf)
+    for i in 0u64..(n_inf * n_inf) {
+        mix.data[i] = rng.normal()
+    }
+    let x = Matrix.zeros(n_samples, n_features)
+    let y: Vec<u64> = Vec.with_capacity<u64>(n_samples)
+    let raw: Vec<f64> = Vec.filled<f64>(n_inf, 0.0f64)
+    for i in 0u64..n_samples {
+        let c = i % n_classes
+        y.push(c)
+        for j in 0u64..n_inf {
+            raw[j] = prototypes.data[c * n_inf + j] + rng.normal()
+        }
+        let off = i * n_features
+        for j in 0u64..n_inf {
+            let s: f64 = 0.0f64
+            for k in 0u64..n_inf {
+                s = std.f64.fma(raw[k], mix.data[k * n_inf + j], s)
+            }
+            x.data[off + j] = s
+        }
+        for j in n_inf..n_features {
+            x.data[off + j] = rng.normal()
+        }
+    }
+    (x, y)
+}
+
+pub fn make_regression(
+    n_samples: u64, n_features: u64, n_informative: u64, noise: f64, seed: u64,
+) -> (Matrix, Vec<f64>, Vec<f64>) {
+    let rng = std.rand.seeded(seed)
+    let n_inf = std.num.min(n_informative, n_features)
+    let coef: Vec<f64> = Vec.filled<f64>(n_features, 0.0f64)
+    for j in 0u64..n_inf {
+        coef[j] = rng.range_f64(1.0f64, 100.0f64) * (if rng.unit() > 0.5f64 { 1.0f64 } else { -1.0f64 })
+    }
+    let x = Matrix.zeros(n_samples, n_features)
+    let y: Vec<f64> = Vec.with_capacity<f64>(n_samples)
+    for i in 0u64..n_samples {
+        let off = i * n_features
+        let yi: f64 = 0.0f64
+        for j in 0u64..n_features {
+            let v = rng.normal()
+            x.data[off + j] = v
+            yi = std.f64.fma(v, coef[j], yi)
+        }
+        y.push(yi + rng.normal() * noise)
+    }
+    (x, y, coef)
+}
+
+pub fn make_moons(n_samples: u64, noise: f64, seed: u64) -> (Matrix, Vec<u64>) {
+    let rng = std.rand.seeded(seed)
+    let n0 = n_samples / 2u64
+    let n1 = n_samples - n0
+    let x = Matrix.zeros(n_samples, 2u64)
+    let y: Vec<u64> = Vec.with_capacity<u64>(n_samples)
+    for i in 0u64..n0 {
+        let ang = std.f64.PI * i.to_f64() / (if n0 > 1u64 { (n0 - 1u64).to_f64() } else { 1.0f64 })
+        x.data[i * 2u64] = std.f64.cos(ang) + rng.normal() * noise
+        x.data[i * 2u64 + 1u64] = std.f64.sin(ang) + rng.normal() * noise
+        y.push(0u64)
+    }
+    for i in 0u64..n1 {
+        let ang = std.f64.PI * i.to_f64() / (if n1 > 1u64 { (n1 - 1u64).to_f64() } else { 1.0f64 })
+        let row = n0 + i
+        x.data[row * 2u64] = 1.0f64 - std.f64.cos(ang) + rng.normal() * noise
+        x.data[row * 2u64 + 1u64] = 1.0f64 - std.f64.sin(ang) - 0.5f64 + rng.normal() * noise
+        y.push(1u64)
+    }
+    (x, y)
+}
+
+pub fn make_circles(n_samples: u64, noise: f64, factor: f64, seed: u64) -> (Matrix, Vec<u64>) {
+    let rng = std.rand.seeded(seed)
+    let n0 = n_samples / 2u64
+    let n1 = n_samples - n0
+    let x = Matrix.zeros(n_samples, 2u64)
+    let y: Vec<u64> = Vec.with_capacity<u64>(n_samples)
+    for i in 0u64..n0 {
+        let ang = std.f64.TAU * i.to_f64() / n0.to_f64()
+        x.data[i * 2u64] = std.f64.cos(ang) + rng.normal() * noise
+        x.data[i * 2u64 + 1u64] = std.f64.sin(ang) + rng.normal() * noise
+        y.push(0u64)
+    }
+    for i in 0u64..n1 {
+        let ang = std.f64.TAU * i.to_f64() / n1.to_f64()
+        let row = n0 + i
+        x.data[row * 2u64] = factor * std.f64.cos(ang) + rng.normal() * noise
+        x.data[row * 2u64 + 1u64] = factor * std.f64.sin(ang) + rng.normal() * noise
+        y.push(1u64)
+    }
+    (x, y)
+}
+
+// ============================================================================
+// Binary Dataset Loader (little-endian format exported by scripts/export_datasets.py)
+// Format: u64 magic (0x42534B4C44415441), u64 n_rows, u64 n_cols, u64 kind (0=classif u64 y, 1=reg f64 y),
+//         f64[n_rows * n_cols] X, then (u64[n_rows] or f64[n_rows]) y
+// ============================================================================
+priv fn read_u64_le(bs: [u8], off: u64) -> u64 {
+    bs[off].to_u64()
+        | (bs[off + 1u64].to_u64() << 8u64)
+        | (bs[off + 2u64].to_u64() << 16u64)
+        | (bs[off + 3u64].to_u64() << 24u64)
+        | (bs[off + 4u64].to_u64() << 32u64)
+        | (bs[off + 5u64].to_u64() << 40u64)
+        | (bs[off + 6u64].to_u64() << 48u64)
+        | (bs[off + 7u64].to_u64() << 56u64)
+}
+
+priv fn read_f64_le(bs: [u8], off: u64) -> f64 {
+    std.f64.from_bits(read_u64_le(bs, off))
+}
+
+pub fn load_classif_bin(path: str) -> (Matrix, Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, SklearnError } {
+    let raw = std.sys.Fs.read(path)?
+    let bs = raw.view_of()
+    if bs.len() < 32u64 {
+        fail sk_err("Dataset file too short: $path")
+    }
+    let n_rows = read_u64_le(bs, 8u64)
+    let n_cols = read_u64_le(bs, 16u64)
+    let kind = read_u64_le(bs, 24u64)
+    if kind != 0u64 {
+        fail sk_err("Expected classification dataset in $path")
+    }
+    let x_cnt = n_rows * n_cols
+    let x_data: Vec<f64> = Vec.with_capacity<f64>(x_cnt)
+    let off: u64 = 32u64
+    for i in 0u64..x_cnt {
+        x_data.push(read_f64_le(bs, off + i * 8u64))
+    }
+    let y_off = off + x_cnt * 8u64
+    let y: Vec<u64> = Vec.with_capacity<u64>(n_rows)
+    for i in 0u64..n_rows {
+        y.push(read_u64_le(bs, y_off + i * 8u64))
+    }
+    (Matrix.from_vec(n_rows, n_cols, move x_data), y)
+}
+
+pub fn load_reg_bin(path: str) -> (Matrix, Vec<f64>) needs { std.sys.Fs } fails { std.sys.IoError, SklearnError } {
+    let raw = std.sys.Fs.read(path)?
+    let bs = raw.view_of()
+    if bs.len() < 32u64 {
+        fail sk_err("Dataset file too short: $path")
+    }
+    let n_rows = read_u64_le(bs, 8u64)
+    let n_cols = read_u64_le(bs, 16u64)
+    let kind = read_u64_le(bs, 24u64)
+    if kind != 1u64 {
+        fail sk_err("Expected regression dataset in $path")
+    }
+    let x_cnt = n_rows * n_cols
+    let x_data: Vec<f64> = Vec.with_capacity<f64>(x_cnt)
+    let off: u64 = 32u64
+    for i in 0u64..x_cnt {
+        x_data.push(read_f64_le(bs, off + i * 8u64))
+    }
+    let y_off = off + x_cnt * 8u64
+    let y: Vec<f64> = Vec.with_capacity<f64>(n_rows)
+    for i in 0u64..n_rows {
+        y.push(read_f64_le(bs, y_off + i * 8u64))
+    }
+    (Matrix.from_vec(n_rows, n_cols, move x_data), y)
+}
+
+// ============================================================================
+// Model Selection: train_test_split, KFold, StratifiedKFold
+// ============================================================================
+pub fn train_test_split_cls(
+    x: Matrix, y: [u64], test_size: f64, seed: u64,
+) -> (Matrix, Matrix, Vec<u64>, Vec<u64>) {
+    let n = x.rows
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    let rng = std.rand.seeded(seed)
+    rng.shuffle<u64>(mut idx.items.slice_mut(0u64, n))
+    let n_test = std.num.max(1u64, std.f64.round(n.to_f64() * test_size).to_u64())
+    let n_train = n - n_test
+    let tr_idx = idx.view_of()[0u64..n_train]
+    let te_idx = idx.view_of()[n_train..n]
+    let y_tr: Vec<u64> = Vec.with_capacity<u64>(n_train)
+    let y_te: Vec<u64> = Vec.with_capacity<u64>(n_test)
+    for i in 0u64..n_train { y_tr.push(y[tr_idx[i]]) }
+    for i in 0u64..n_test { y_te.push(y[te_idx[i]]) }
+    (x.take_rows(tr_idx), x.take_rows(te_idx), y_tr, y_te)
+}
+
+pub fn train_test_split_reg(
+    x: Matrix, y: [f64], test_size: f64, seed: u64,
+) -> (Matrix, Matrix, Vec<f64>, Vec<f64>) {
+    let n = x.rows
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    let rng = std.rand.seeded(seed)
+    rng.shuffle<u64>(mut idx.items.slice_mut(0u64, n))
+    let n_test = std.num.max(1u64, std.f64.round(n.to_f64() * test_size).to_u64())
+    let n_train = n - n_test
+    let tr_idx = idx.view_of()[0u64..n_train]
+    let te_idx = idx.view_of()[n_train..n]
+    let y_tr: Vec<f64> = Vec.with_capacity<f64>(n_train)
+    let y_te: Vec<f64> = Vec.with_capacity<f64>(n_test)
+    for i in 0u64..n_train { y_tr.push(y[tr_idx[i]]) }
+    for i in 0u64..n_test { y_te.push(y[te_idx[i]]) }
+    (x.take_rows(tr_idx), x.take_rows(te_idx), y_tr, y_te)
+}
+
+pub struct FoldSplit {
+    pub train_idx: Vec<u64>,
+    pub val_idx: Vec<u64>,
+}
+
+pub fn kfold_splits(n_samples: u64, n_splits: u64, shuffle: bool, seed: u64) -> Vec<FoldSplit> {
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n_samples)
+    for i in 0u64..n_samples { idx.push(i) }
+    if shuffle {
+        let rng = std.rand.seeded(seed)
+        rng.shuffle<u64>(mut idx.items.slice_mut(0u64, n_samples))
+    }
+    let folds: Vec<FoldSplit> = Vec.new<FoldSplit>()
+    let base = n_samples / n_splits
+    let rem = n_samples % n_splits
+    let start: u64 = 0u64
+    for f in 0u64..n_splits {
+        let fsize = base + (if f < rem { 1u64 } else { 0u64 })
+        let end = start + fsize
+        let tr: Vec<u64> = Vec.with_capacity<u64>(n_samples - fsize)
+        let va: Vec<u64> = Vec.with_capacity<u64>(fsize)
+        for i in 0u64..n_samples {
+            if i >= start && i < end {
+                va.push(idx[i])
+            } else {
+                tr.push(idx[i])
+            }
+        }
+        folds.push(FoldSplit { train_idx: tr, val_idx: va })
+        start = end
+    }
+    folds
+}
+
+pub fn stratified_kfold_splits(y: [u64], n_splits: u64, seed: u64) -> Vec<FoldSplit> {
+    let n = y.len()
+    let nc = num_classes(y)
+    let by_cls: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    for _ in 0u64..nc { by_cls.push(Vec.new<u64>()) }
+    for i in 0u64..n { by_cls[y[i]].push(i) }
+    let rng = std.rand.seeded(seed)
+    let fold_assign: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    for c in 0u64..nc {
+        let m = by_cls[c].len()
+        if m > 0u64 {
+            rng.shuffle<u64>(mut by_cls[c].items.slice_mut(0u64, m))
+            for k in 0u64..m {
+                fold_assign[by_cls[c][k]] = k % n_splits
+            }
+        }
+    }
+    let folds: Vec<FoldSplit> = Vec.new<FoldSplit>()
+    for f in 0u64..n_splits {
+        let tr: Vec<u64> = Vec.new<u64>()
+        let va: Vec<u64> = Vec.new<u64>()
+        for i in 0u64..n {
+            if fold_assign[i] == f { va.push(i) } else { tr.push(i) }
+        }
+        folds.push(FoldSplit { train_idx: tr, val_idx: va })
+    }
+    folds
+}
+
+// ============================================================================
+// Classification Metrics
+// ============================================================================
+pub fn accuracy_score(y_true: [u64], y_pred: [u64]) -> f64 {
+    let n = y_true.len()
+    if n == 0u64 { return 0.0f64 }
+    let ok: u64 = 0u64
+    for i in 0u64..n {
+        if y_true[i] == y_pred[i] { ok = ok + 1u64 }
+    }
+    ok.to_f64() / n.to_f64()
+}
+
+pub fn confusion_matrix(y_true: [u64], y_pred: [u64], n_classes: u64) -> Vec<u64> {
+    let cm: Vec<u64> = Vec.filled<u64>(n_classes * n_classes, 0u64)
+    for i in 0u64..y_true.len() {
+        let t = y_true[i]
+        let p = y_pred[i]
+        if t < n_classes && p < n_classes {
+            cm[t * n_classes + p] = cm[t * n_classes + p] + 1u64
+        }
+    }
+    cm
+}
+
+pub fn f1_macro_score(y_true: [u64], y_pred: [u64]) -> f64 {
+    let nc = std.num.max(num_classes(y_true), num_classes(y_pred))
+    let cm = confusion_matrix(y_true, y_pred, nc)
+    let sum_f1: f64 = 0.0f64
+    let active: u64 = 0u64
+    for c in 0u64..nc {
+        let tp = cm[c * nc + c].to_f64()
+        let fp: f64 = 0.0f64
+        let fn_c: f64 = 0.0f64
+        for j in 0u64..nc {
+            if j != c {
+                fn_c = fn_c + cm[c * nc + j].to_f64()
+                fp = fp + cm[j * nc + c].to_f64()
+            }
+        }
+        let denom = 2.0f64 * tp + fp + fn_c
+        if denom > 0.0f64 {
+            sum_f1 = sum_f1 + (2.0f64 * tp) / denom
+            active = active + 1u64
+        }
+    }
+    if active > 0u64 { sum_f1 / active.to_f64() } else { 0.0f64 }
+}
+
+pub fn precision_binary(y_true: [u64], y_pred: [u64]) -> f64 {
+    let tp: u64 = 0u64
+    let fp: u64 = 0u64
+    for i in 0u64..y_true.len() {
+        if y_pred[i] == 1u64 {
+            if y_true[i] == 1u64 { tp = tp + 1u64 } else { fp = fp + 1u64 }
+        }
+    }
+    if tp + fp == 0u64 { 0.0f64 } else { tp.to_f64() / (tp + fp).to_f64() }
+}
+
+pub fn recall_binary(y_true: [u64], y_pred: [u64]) -> f64 {
+    let tp: u64 = 0u64
+    let fn_c: u64 = 0u64
+    for i in 0u64..y_true.len() {
+        if y_true[i] == 1u64 {
+            if y_pred[i] == 1u64 { tp = tp + 1u64 } else { fn_c = fn_c + 1u64 }
+        }
+    }
+    if tp + fn_c == 0u64 { 0.0f64 } else { tp.to_f64() / (tp + fn_c).to_f64() }
+}
+
+pub fn f1_binary(y_true: [u64], y_pred: [u64]) -> f64 {
+    let p = precision_binary(y_true, y_pred)
+    let r = recall_binary(y_true, y_pred)
+    if p + r == 0.0f64 { 0.0f64 } else { 2.0f64 * p * r / (p + r) }
+}
+
+pub fn roc_auc_score(y_true: [u64], y_score: [f64]) -> f64 {
+    let n = y_true.len()
+    let order = argsort_f64_desc(y_score)
+    let n_pos: f64 = 0.0f64
+    let n_neg: f64 = 0.0f64
+    for i in 0u64..n {
+        if y_true[i] == 1u64 { n_pos = n_pos + 1.0f64 } else { n_neg = n_neg + 1.0f64 }
+    }
+    if n_pos == 0.0f64 || n_neg == 0.0f64 { return 0.5f64 }
+    let tp: f64 = 0.0f64
+    let fp: f64 = 0.0f64
+    let prev_tp: f64 = 0.0f64
+    let prev_fp: f64 = 0.0f64
+    let auc: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < n {
+        let sc = y_score[order[i]]
+        while i < n && y_score[order[i]] == sc {
+            if y_true[order[i]] == 1u64 { tp = tp + 1.0f64 } else { fp = fp + 1.0f64 }
+            i = i + 1u64
+        }
+        auc = auc + (fp - prev_fp) * 0.5f64 * (tp + prev_tp)
+        prev_tp = tp
+        prev_fp = fp
+    }
+    auc / (n_pos * n_neg)
+}
+
+pub fn log_loss_score(y_true: [u64], proba: Matrix) -> f64 {
+    let n = y_true.len()
+    let nc = proba.cols
+    let total: f64 = 0.0f64
+    let eps: f64 = 1e-15f64
+    for i in 0u64..n {
+        let p = std.f64.clamp(proba.data[i * nc + y_true[i]], eps, 1.0f64 - eps)
+        total = total - std.f64.ln(p)
+    }
+    total / n.to_f64()
+}
+
+// ============================================================================
+// Regression Metrics
+// ============================================================================
+pub fn mean_squared_error(y_true: [f64], y_pred: [f64]) -> f64 {
+    let n = y_true.len()
+    let s: f64 = 0.0f64
+    for i in 0u64..n {
+        let d = y_true[i] - y_pred[i]
+        s = std.f64.fma(d, d, s)
+    }
+    s / n.to_f64()
+}
+
+pub fn root_mean_squared_error(y_true: [f64], y_pred: [f64]) -> f64 {
+    std.f64.sqrt(mean_squared_error(y_true, y_pred))
+}
+
+pub fn mean_absolute_error(y_true: [f64], y_pred: [f64]) -> f64 {
+    let n = y_true.len()
+    let s: f64 = 0.0f64
+    for i in 0u64..n {
+        s = s + std.f64.abs(y_true[i] - y_pred[i])
+    }
+    s / n.to_f64()
+}
+
+pub fn median_absolute_error(y_true: [f64], y_pred: [f64]) -> f64 {
+    let errs: Vec<f64> = Vec.with_capacity<f64>(y_true.len())
+    for i in 0u64..y_true.len() {
+        errs.push(std.f64.abs(y_true[i] - y_pred[i]))
+    }
+    median_slice(errs.view_of())
+}
+
+pub fn r2_score(y_true: [f64], y_pred: [f64]) -> f64 {
+    let n = y_true.len()
+    let my = mean_f64(y_true)
+    let ss_res: f64 = 0.0f64
+    let ss_tot: f64 = 0.0f64
+    for i in 0u64..n {
+        let r = y_true[i] - y_pred[i]
+        let t = y_true[i] - my
+        ss_res = std.f64.fma(r, r, ss_res)
+        ss_tot = std.f64.fma(t, t, ss_tot)
+    }
+    if ss_tot == 0.0f64 { 0.0f64 } else { 1.0f64 - ss_res / ss_tot }
+}
+
+pub fn explained_variance_score(y_true: [f64], y_pred: [f64]) -> f64 {
+    let n = y_true.len()
+    let diff: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n { diff.push(y_true[i] - y_pred[i]) }
+    let vy = var_f64(y_true, mean_f64(y_true))
+    let vd = var_f64(diff.view_of(), mean_f64(diff.view_of()))
+    if vy == 0.0f64 { 0.0f64 } else { 1.0f64 - vd / vy }
+}
+
+// ============================================================================
+// Clustering Metrics
+// ============================================================================
+priv fn comb2(n: u64) -> f64 {
+    if n < 2u64 { 0.0f64 } else { (n * (n - 1u64)).to_f64() * 0.5f64 }
+}
+
+pub fn adjusted_rand_score(labels_true: [u64], labels_pred: [u64]) -> f64 {
+    let n = labels_true.len()
+    let ut = unique_u64(labels_true)
+    let up = unique_u64(labels_pred)
+    let mt: Map<u64, u64> = Map.new<u64, u64>()
+    let mp: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0u64..ut.len() { mt.insert(ut[i], i) }
+    for i in 0u64..up.len() { mp.insert(up[i], i) }
+    let nt = ut.len()
+    let np = up.len()
+    let cont: Vec<u64> = Vec.filled<u64>(nt * np, 0u64)
+    let a: Vec<u64> = Vec.filled<u64>(nt, 0u64)
+    let b: Vec<u64> = Vec.filled<u64>(np, 0u64)
+    for i in 0u64..n {
+        let r = mt.lookup(labels_true[i]) ?? 0u64
+        let c = mp.lookup(labels_pred[i]) ?? 0u64
+        cont[r * np + c] = cont[r * np + c] + 1u64
+        a[r] = a[r] + 1u64
+        b[c] = b[c] + 1u64
+    }
+    let sum_comb_c: f64 = 0.0f64
+    for i in 0u64..(nt * np) { sum_comb_c = sum_comb_c + comb2(cont[i]) }
+    let sum_comb_a: f64 = 0.0f64
+    for i in 0u64..nt { sum_comb_a = sum_comb_a + comb2(a[i]) }
+    let sum_comb_b: f64 = 0.0f64
+    for i in 0u64..np { sum_comb_b = sum_comb_b + comb2(b[i]) }
+    let total = comb2(n)
+    if total == 0.0f64 { return 1.0f64 }
+    let expected = (sum_comb_a * sum_comb_b) / total
+    let max_idx = 0.5f64 * (sum_comb_a + sum_comb_b)
+    if max_idx == expected { 1.0f64 } else { (sum_comb_c - expected) / (max_idx - expected) }
+}
+
+pub fn silhouette_score(x: Matrix, labels: [u64]) -> f64 needs { std.tasks.Tasks } {
+    let n = x.rows
+    let k = num_classes(labels)
+    if k < 2u64 || n < 3u64 { return 0.0f64 }
+    let dists = pairwise_sq_dist_par_f64(x, x)
+    let cnts: Vec<u64> = Vec.filled<u64>(k, 0u64)
+    for i in 0u64..n { cnts[labels[i]] = cnts[labels[i]] + 1u64 }
+    let s_vals: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let dv = dists.view()
+    let lv = labels
+    std.tasks.par_for_chunks_mut(mut s_vals.items.slice_mut(0u64, n), (n + 5u64) / 6u64) { idx, mut chunk =>
+        let r_step = (n + 5u64) / 6u64
+        let r0 = idx * r_step
+        let cls_sum: Vec<f64> = Vec.filled<f64>(k, 0.0f64)
+        for ii in 0u64..chunk.len() {
+            let i = r0 + ii
+            let li = lv[i]
+            if cnts[li] <= 1u64 {
+                chunk[ii] = 0.0f64
+                continue
+            }
+            zero_f64(mut cls_sum.items.slice_mut(0u64, k))
+            let row_off = i * n
+            for j in 0u64..n {
+                let d2 = dv[row_off + j]
+                let d = if d2 > 0.0f64 { std.f64.sqrt(d2) } else { 0.0f64 }
+                cls_sum[lv[j]] = cls_sum[lv[j]] + d
+            }
+            let a_i = cls_sum[li] / (cnts[li] - 1u64).to_f64()
+            let b_i = std.f64.INFINITY
+            for c in 0u64..k {
+                if c != li && cnts[c] > 0u64 {
+                    let avg = cls_sum[c] / cnts[c].to_f64()
+                    if avg < b_i { b_i = avg }
+                }
+            }
+            let denom = std.f64.max(a_i, b_i)
+            chunk[ii] = if denom > 0.0f64 { (b_i - a_i) / denom } else { 0.0f64 }
+        }
+    }
+    mean_f64(s_vals.view_of())
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "gpu_sklearn"
+    version: "0.1.0"
+    entry: "gpu_sklearn.main"
+    deps: [
+        Dep { name: "sklearn" }
+        Dep { name: "cuda", allow_ffi: true }
+    ]
+}

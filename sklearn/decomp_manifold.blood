@@ -1,0 +1,547 @@
+namespace sklearn
+
+// ============================================================================
+// PCA (exact Gram-Jacobi or Randomized SVD for high-dimensional matrices!)
+// ============================================================================
+pub struct PCA {
+    pub n_components: u64,
+    pub mean: Vec<f64>,
+    pub components: Matrix,             // [k, d]
+    pub explained_variance: Vec<f64>,
+    pub explained_variance_ratio: Vec<f64>,
+    pub singular_values: Vec<f64>,
+}
+
+pub fn PCA.new(n_components: u64) -> PCA {
+    PCA {
+        n_components, mean: Vec.new<f64>(), components: Matrix.zeros(0u64, 0u64),
+        explained_variance: Vec.new<f64>(), explained_variance_ratio: Vec.new<f64>(),
+        singular_values: Vec.new<f64>(),
+    }
+}
+
+pub fn PCA.fit(mut est: PCA, x: Matrix, seed: u64) needs { std.tasks.Tasks } {
+    let n = x.rows
+    let d = x.cols
+    let k = std.num.min(est.n_components, std.num.min(n, d))
+    let nf1 = std.f64.max((n - 1u64).to_f64(), 1.0f64)
+    if d <= 256u64 && d <= n {
+        // Zero-copy fused parallel Gram dsyrk + mean (no xc alloc, no wasted U matmul!)
+        let (g, mu) = gram_xtx_centered_par(x.view(), n, d)
+        let total_var = g.trace() / nf1
+        let (evals, v) = eigh_jacobi(g.view(), d, 80u64)
+        let s: Vec<f64> = Vec.with_capacity<f64>(k)
+        let ev: Vec<f64> = Vec.with_capacity<f64>(k)
+        let evr: Vec<f64> = Vec.with_capacity<f64>(k)
+        let vt = Matrix.zeros(k, d)
+        let tv = std.f64.max(total_var, 1e-15f64)
+        for j in 0u64..k {
+            let e_pos = if evals[j] > 0.0f64 { evals[j] } else { 0.0f64 }
+            let sv = std.f64.sqrt(e_pos)
+            let var_j = e_pos / nf1
+            s.push(sv)
+            ev.push(var_j)
+            evr.push(var_j / tv)
+            for c in 0u64..d { vt.data[j * d + c] = v.data[c * d + j] }
+        }
+        est.mean = mu
+        est.components = vt
+        est.singular_values = s
+        est.explained_variance = ev
+        est.explained_variance_ratio = evr
+        return
+    }
+    let (xc, mu) = center_x_only(x)
+    let total_var: f64 = 0.0f64
+    for c in 0u64..d {
+        let s2: f64 = 0.0f64
+        for r in 0u64..n {
+            let v = xc.data[r * d + c]
+            s2 = std.f64.fma(v, v, s2)
+        }
+        total_var = total_var + s2 / nf1
+    }
+    let (_, s, vt) = svd_truncated(xc, k, seed)
+    let ev: Vec<f64> = Vec.with_capacity<f64>(s.len())
+    let evr: Vec<f64> = Vec.with_capacity<f64>(s.len())
+    let tv = std.f64.max(total_var, 1e-15f64)
+    for j in 0u64..s.len() {
+        let v = (s[j] * s[j]) / nf1
+        ev.push(v)
+        evr.push(v / tv)
+    }
+    est.mean = mu
+    est.components = vt
+    est.singular_values = s
+    est.explained_variance = ev
+    est.explained_variance_ratio = evr
+}
+
+pub fn PCA.transform(est: PCA, x: Matrix) -> Matrix needs { std.tasks.Tasks } {
+    let n = x.rows
+    let d = x.cols
+    let k = est.components.rows
+    let vt = est.components.transpose()
+    pca_transform_par_f64(x.view(), est.mean.view_of(), vt.view(), n, d, k)
+}
+
+pub fn PCA.inverse_transform(est: PCA, z: Matrix) -> Matrix needs { std.tasks.Tasks } {
+    let rec = matmul_mat_par(z, est.components)
+    let d = rec.cols
+    for r in 0u64..rec.rows {
+        let off = r * d
+        for c in 0u64..d { rec.data[off + c] = rec.data[off + c] + est.mean[c] }
+    }
+    rec
+}
+
+pub fn PCA.fit_transform(mut est: PCA, x: Matrix, seed: u64) -> Matrix needs { std.tasks.Tasks } {
+    est.fit(x, seed)
+    est.transform(x)
+}
+
+// ============================================================================
+// TruncatedSVD (no centering, works on TF-IDF / sparse-like dense matrices)
+// ============================================================================
+pub struct TruncatedSVD {
+    pub n_components: u64,
+    pub components: Matrix,
+    pub singular_values: Vec<f64>,
+}
+
+pub fn TruncatedSVD.new(n_components: u64) -> TruncatedSVD {
+    TruncatedSVD { n_components, components: Matrix.zeros(0u64, 0u64), singular_values: Vec.new<f64>() }
+}
+
+pub fn TruncatedSVD.fit_transform(mut est: TruncatedSVD, x: Matrix, seed: u64) -> Matrix needs { std.tasks.Tasks } {
+    let (u, s, vt) = svd_truncated(x, est.n_components, seed)
+    est.components = vt
+    est.singular_values = s
+    let k = est.singular_values.len()
+    for r in 0u64..u.rows {
+        let off = r * k
+        for j in 0u64..k { u.data[off + j] = u.data[off + j] * est.singular_values[j] }
+    }
+    u
+}
+
+// ============================================================================
+// NMF (Non-negative Matrix Factorization via multiplicative updates)
+// ============================================================================
+pub struct NMF {
+    pub n_components: u64,
+    pub max_iter: u64,
+    pub seed: u64,
+    pub components: Matrix, // H: [k, d]
+}
+
+pub fn NMF.new(n_components: u64, max_iter: u64, seed: u64) -> NMF {
+    NMF { n_components, max_iter, seed, components: Matrix.zeros(0u64, 0u64) }
+}
+
+pub fn NMF.fit_transform(mut est: NMF, x: Matrix) -> Matrix needs { std.tasks.Tasks } {
+    let n = x.rows
+    let d = x.cols
+    let k = est.n_components
+    let rng = std.rand.seeded(est.seed)
+    let avg = std.f64.sqrt(std.f64.max(mean_f64(x.view()), 1e-6f64) / k.to_f64())
+    let w = Matrix.zeros(n, k)
+    let h = Matrix.zeros(k, d)
+    for i in 0u64..(n * k) { w.data[i] = avg * (0.1f64 + rng.unit()) }
+    for i in 0u64..(k * d) { h.data[i] = avg * (0.1f64 + rng.unit()) }
+    let eps: f64 = 1e-12f64
+
+    for _ in 0u64..est.max_iter {
+        // Update H *= (W^T X) / (W^T W H + eps)
+        let wtx = Matrix.zeros(k, d)
+        matmul_tn_f64(w.view(), x.view(), mut wtx.slice_mut(), k, n, d)
+        let wtw = Matrix.zeros(k, k)
+        matmul_tn_f64(w.view(), w.view(), mut wtw.slice_mut(), k, n, k)
+        let wtwh = matmul_mat_par(wtw, h)
+        for i in 0u64..(k * d) {
+            h.data[i] = h.data[i] * (wtx.data[i] / (wtwh.data[i] + eps))
+        }
+        // Update W *= (X H^T) / (W H H^T + eps)
+        let xht = Matrix.zeros(n, k)
+        matmul_nt_par_f64(x.view(), h.view(), mut xht.slice_mut(), n, d, k)
+        let hht = Matrix.zeros(k, k)
+        matmul_nt_par_f64(h.view(), h.view(), mut hht.slice_mut(), k, d, k)
+        let whht = matmul_mat_par(w, hht)
+        for i in 0u64..(n * k) {
+            w.data[i] = w.data[i] * (xht.data[i] / (whht.data[i] + eps))
+        }
+    }
+    est.components = h
+    w
+}
+
+// ============================================================================
+// FastICA (whitened symmetric fixed-point ICA with logcosh contrast)
+// ============================================================================
+pub struct FastICA {
+    pub n_components: u64,
+    pub max_iter: u64,
+    pub seed: u64,
+    pub mean: Vec<f64>,
+    pub unmixing: Matrix, // [k, d]
+}
+
+pub fn FastICA.new(n_components: u64, max_iter: u64, seed: u64) -> FastICA {
+    FastICA { n_components, max_iter, seed, mean: Vec.new<f64>(), unmixing: Matrix.zeros(0u64, 0u64) }
+}
+
+priv fn sym_decorrelate(w: Matrix) -> Matrix {
+    let k = w.rows
+    let wwt = Matrix.zeros(k, k)
+    matmul_nt_f64(w.view(), w.view(), mut wwt.slice_mut(), k, k, k)
+    let (evals, evecs) = eigh_jacobi(wwt.view(), k, 60u64)
+    let inv_sqrt = Matrix.zeros(k, k)
+    for i in 0u64..k {
+        for j in 0u64..k {
+            let s: f64 = 0.0f64
+            for t in 0u64..k {
+                let d_val = 1.0f64 / std.f64.sqrt(std.f64.max(evals[t], 1e-12f64))
+                s = s + evecs.data[i * k + t] * d_val * evecs.data[j * k + t]
+            }
+            inv_sqrt.data[i * k + j] = s
+        }
+    }
+    matmul_mat(inv_sqrt, w)
+}
+
+pub fn FastICA.fit_transform(mut est: FastICA, x: Matrix) -> Matrix needs { std.tasks.Tasks } {
+    let n = x.rows
+    let d = x.cols
+    let k = std.num.min(est.n_components, d)
+    let (xc, mu) = center_x_only(x)
+    let (_, s, vt) = svd_truncated(xc, k, est.seed)
+    // Whitening matrix K = diag(1/s) @ Vt  ([k, d])
+    let sqrt_n = std.f64.sqrt(n.to_f64())
+    let k_mat = Matrix.zeros(k, d)
+    for r in 0u64..k {
+        let sc = sqrt_n / std.f64.max(s[r], 1e-12f64)
+        for c in 0u64..d { k_mat.data[r * d + c] = vt.data[r * d + c] * sc }
+    }
+    // X1 = Xc @ K^T  ([n, k])
+    let x1 = Matrix.zeros(n, k)
+    matmul_nt_par_f64(xc.view(), k_mat.view(), mut x1.slice_mut(), n, d, k)
+
+    let rng = std.rand.seeded(est.seed)
+    let w = Matrix.zeros(k, k)
+    for i in 0u64..(k * k) { w.data[i] = rng.normal() }
+    w = sym_decorrelate(w)
+
+    let wx = Matrix.zeros(n, k)
+    for _ in 0u64..est.max_iter {
+        matmul_nt_par_f64(x1.view(), w.view(), mut wx.slice_mut(), n, k, k)
+        let w_new = Matrix.zeros(k, k)
+        for c in 0u64..k {
+            let sum_gp: f64 = 0.0f64
+            let w_row = w_new.row_mut(c)
+            for i in 0u64..n {
+                let g = std.f64.tanh(wx.data[i * k + c])
+                let gp = 1.0f64 - g * g
+                sum_gp = sum_gp + gp
+                axpy_f64(g, x1.row(i), mut w_row)
+            }
+            let nf = n.to_f64()
+            let mean_gp = sum_gp / nf
+            for j in 0u64..k {
+                w_row[j] = w_row[j] / nf - mean_gp * w.data[c * k + j]
+            }
+        }
+        w_new = sym_decorrelate(w_new)
+        let max_lim: f64 = 0.0f64
+        for c in 0u64..k {
+            let dp = std.f64.abs(dot_f64(w_new.row(c), w.row(c)))
+            let diff = std.f64.abs(dp - 1.0f64)
+            if diff > max_lim { max_lim = diff }
+        }
+        w = w_new
+        if max_lim < 1e-4f64 { break }
+    }
+    est.mean = mu
+    est.unmixing = matmul_mat(w, k_mat)
+    let out = Matrix.zeros(n, k)
+    matmul_nt_par_f64(x1.view(), w.view(), mut out.slice_mut(), n, k, k)
+    out
+}
+
+// ============================================================================
+// LinearDiscriminantAnalysis (LDA) & QuadraticDiscriminantAnalysis (QDA)
+// ============================================================================
+pub struct LinearDiscriminantAnalysis {
+    pub shrinkage: f64,
+    pub n_classes: u64,
+    pub weights: Matrix, // [K, d]
+    pub biases: Vec<f64>,
+}
+
+pub fn LinearDiscriminantAnalysis.new(shrinkage: f64) -> LinearDiscriminantAnalysis {
+    LinearDiscriminantAnalysis { shrinkage, n_classes: 0u64, weights: Matrix.zeros(0u64, 0u64), biases: Vec.new<f64>() }
+}
+
+pub fn LinearDiscriminantAnalysis.fit(mut est: LinearDiscriminantAnalysis, x: Matrix, y: [u64]) fails { SklearnError } {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let counts: Vec<u64> = Vec.filled<u64>(nc, 0u64)
+    let means = Matrix.zeros(nc, d)
+    for r in 0u64..n {
+        let k = y[r]
+        counts[k] = counts[k] + 1u64
+        axpy_f64(1.0f64, x.row(r), mut means.row_mut(k))
+    }
+    for k in 0u64..nc {
+        if counts[k] > 0u64 { scal_f64(1.0f64 / counts[k].to_f64(), mut means.row_mut(k)) }
+    }
+    // Pooled within-class covariance
+    let cov = Matrix.zeros(d, d)
+    let diff: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for r in 0u64..n {
+        let k = y[r]
+        let row = x.row(r)
+        let mu = means.row(k)
+        for j in 0u64..d { diff[j] = row[j] - mu[j] }
+        for a in 0u64..d {
+            for b in a..d { cov.data[a * d + b] = std.f64.fma(diff[a], diff[b], cov.data[a * d + b]) }
+        }
+    }
+    let denom = std.f64.max((n - nc).to_f64(), 1.0f64)
+    let avg_diag: f64 = 0.0f64
+    for a in 0u64..d {
+        avg_diag = avg_diag + cov.data[a * d + a] / denom
+    }
+    avg_diag = avg_diag / d.to_f64()
+    for a in 0u64..d {
+        for b in a..d {
+            let v = cov.data[a * d + b] / denom
+            if a == b {
+                let s = (1.0f64 - est.shrinkage) * v + est.shrinkage * avg_diag + 1e-6f64
+                cov.data[a * d + b] = s
+            } else {
+                let s = (1.0f64 - est.shrinkage) * v
+                cov.data[a * d + b] = s
+                cov.data[b * d + a] = s
+            }
+        }
+    }
+    let l = cholesky_jitter(cov.view(), d)?
+    let w = Matrix.zeros(nc, d)
+    let b: Vec<f64> = Vec.with_capacity<f64>(nc)
+    for k in 0u64..nc {
+        let mu = means.row(k)
+        let wk = cholesky_solve(l.view_of(), d, mu)
+        for j in 0u64..d { w.data[k * d + j] = wk[j] }
+        let prior = std.f64.max(counts[k].to_f64() / n.to_f64(), 1e-12f64)
+        b.push(-0.5f64 * dot_f64(mu, wk.view_of()) + std.f64.ln(prior))
+    }
+    est.weights = w
+    est.biases = b
+}
+
+pub fn LinearDiscriminantAnalysis.predict(est: LinearDiscriminantAnalysis, x: Matrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for r in 0u64..x.rows {
+        let row = x.row(r)
+        let best_k: u64 = 0u64
+        let best_s = std.f64.NEG_INFINITY
+        for k in 0u64..est.n_classes {
+            let s = dot_f64(row, est.weights.row(k)) + est.biases[k]
+            if s > best_s { best_s = s; best_k = k }
+        }
+        out.push(best_k)
+    }
+    out
+}
+
+pub struct QuadraticDiscriminantAnalysis {
+    pub reg_param: f64,
+    pub n_classes: u64,
+    pub priors: Vec<f64>,
+    pub means: Matrix,
+    pub chols: Vec<Vec<f64>>,
+    pub log_dets: Vec<f64>,
+}
+
+pub fn QuadraticDiscriminantAnalysis.new(reg_param: f64) -> QuadraticDiscriminantAnalysis {
+    QuadraticDiscriminantAnalysis {
+        reg_param, n_classes: 0u64, priors: Vec.new<f64>(),
+        means: Matrix.zeros(0u64, 0u64), chols: Vec.new<Vec<f64>>(), log_dets: Vec.new<f64>(),
+    }
+}
+
+pub fn QuadraticDiscriminantAnalysis.fit(mut est: QuadraticDiscriminantAnalysis, x: Matrix, y: [u64]) fails { SklearnError } {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let counts: Vec<u64> = Vec.filled<u64>(nc, 0u64)
+    let means = Matrix.zeros(nc, d)
+    for r in 0u64..n {
+        counts[y[r]] = counts[y[r]] + 1u64
+        axpy_f64(1.0f64, x.row(r), mut means.row_mut(y[r]))
+    }
+    let priors: Vec<f64> = Vec.with_capacity<f64>(nc)
+    let chols: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    let log_dets: Vec<f64> = Vec.with_capacity<f64>(nc)
+    let diff: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for k in 0u64..nc {
+        let cnt = std.f64.max(counts[k].to_f64(), 1.0f64)
+        priors.push(std.f64.ln(cnt / n.to_f64()))
+        scal_f64(1.0f64 / cnt, mut means.row_mut(k))
+        let cov = Matrix.zeros(d, d)
+        for r in 0u64..n {
+            if y[r] != k { continue }
+            let row = x.row(r)
+            let mu = means.row(k)
+            for j in 0u64..d { diff[j] = row[j] - mu[j] }
+            for a in 0u64..d {
+                for b in a..d { cov.data[a * d + b] = std.f64.fma(diff[a], diff[b], cov.data[a * d + b]) }
+            }
+        }
+        let den = std.f64.max((counts[k] - 1u64).to_f64(), 1.0f64)
+        for a in 0u64..d {
+            for b in a..d {
+                let v = (cov.data[a * d + b] / den) * (1.0f64 - est.reg_param)
+                if a == b { cov.data[a * d + b] = v + est.reg_param + 1e-5f64 }
+                else { cov.data[a * d + b] = v; cov.data[b * d + a] = v }
+            }
+        }
+        let l = cholesky_jitter(cov.view(), d)?
+        log_dets.push(log_det_from_cholesky(l.view_of(), d))
+        chols.push(l)
+    }
+    est.priors = priors
+    est.means = means
+    est.chols = chols
+    est.log_dets = log_dets
+}
+
+pub fn QuadraticDiscriminantAnalysis.predict(est: QuadraticDiscriminantAnalysis, x: Matrix) -> Vec<u64> {
+    let d = x.cols
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    let diff: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    let y_sol: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for r in 0u64..x.rows {
+        let row = x.row(r)
+        let best_k: u64 = 0u64
+        let best_s = std.f64.NEG_INFINITY
+        for k in 0u64..est.n_classes {
+            let mu = est.means.row(k)
+            for j in 0u64..d { diff[j] = row[j] - mu[j] }
+            let l = est.chols[k].view_of()
+            let maha: f64 = 0.0f64
+            for i in 0u64..d {
+                let s = diff[i]
+                for c in 0u64..i { s = s - l[i * d + c] * y_sol[c] }
+                let yr = s / l[i * d + i]
+                y_sol[i] = yr
+                maha = std.f64.fma(yr, yr, maha)
+            }
+            let sc = est.priors[k] - 0.5f64 * (est.log_dets[k] + maha)
+            if sc > best_s { best_s = sc; best_k = k }
+        }
+        out.push(best_k)
+    }
+    out
+}
+
+// ============================================================================
+// t-SNE (exact Student-t SNE with perplexity binary search + early exaggeration!)
+// ============================================================================
+pub fn tsne_fit_transform(
+    x: Matrix, n_components: u64, perplexity: f64, n_iter: u64, lr: f64, seed: u64,
+) -> Matrix needs { std.tasks.Tasks } {
+    let n = x.rows
+    let d2 = pairwise_sq_dist_par_f64(x, x)
+    let target_h = std.f64.ln(perplexity)
+    let p_mat = Matrix.zeros(n, n)
+    // Binary search Gaussian precision beta_i for each row to match target perplexity
+    for i in 0u64..n {
+        let lo: f64 = 1e-10f64
+        let hi: f64 = 1e4f64
+        let beta: f64 = 1.0f64
+        let row_off = i * n
+        for _ in 0u64..50u64 {
+            let sum_p: f64 = 0.0f64
+            let sum_dp: f64 = 0.0f64
+            for j in 0u64..n {
+                if j == i { p_mat.data[row_off + j] = 0.0f64; continue }
+                let dij = d2.data[row_off + j]
+                let e = std.f64.exp(-beta * dij)
+                p_mat.data[row_off + j] = e
+                sum_p = sum_p + e
+                sum_dp = sum_dp + dij * e
+            }
+            if sum_p < 1e-15f64 { beta = beta * 0.5f64; continue }
+            let h = std.f64.ln(sum_p) + beta * (sum_dp / sum_p)
+            let diff = h - target_h
+            if std.f64.abs(diff) < 1e-5f64 { break }
+            if diff > 0.0f64 { lo = beta; beta = if hi >= 1e3f64 { beta * 2.0f64 } else { 0.5f64 * (lo + hi) } }
+            else { hi = beta; beta = 0.5f64 * (lo + hi) }
+        }
+        let s = sum_f64(p_mat.row(i))
+        let inv = if s > 1e-15f64 { 1.0f64 / s } else { 0.0f64 }
+        scal_f64(inv, mut p_mat.row_mut(i))
+    }
+    // Symmetrize P = (P + P^T) / (2N)
+    let inv_2n = 1.0f64 / (2.0f64 * n.to_f64())
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let pv = std.f64.max((p_mat.data[i * n + j] + p_mat.data[j * n + i]) * inv_2n, 1e-12f64)
+            p_mat.data[i * n + j] = pv
+            p_mat.data[j * n + i] = pv
+        }
+    }
+    let rng = std.rand.seeded(seed)
+    let y = Matrix.zeros(n, n_components)
+    for i in 0u64..(n * n_components) { y.data[i] = rng.normal() * 1e-4f64 }
+    let vel = Matrix.zeros(n, n_components)
+    let grad = Matrix.zeros(n, n_components)
+    let num = Matrix.zeros(n, n)
+
+    for it in 0u64..n_iter {
+        let exag = if it < 100u64 { 4.0f64 } else { 1.0f64 }
+        let mom = if it < 100u64 { 0.5f64 } else { 0.8f64 }
+        let y_d2 = pairwise_sq_dist_par_f64(y, y)
+        let sum_q: f64 = 0.0f64
+        for i in 0u64..n {
+            num.data[i * n + i] = 0.0f64
+            for j in (i + 1u64)..n {
+                let v = 1.0f64 / (1.0f64 + y_d2.data[i * n + j])
+                num.data[i * n + j] = v
+                num.data[j * n + i] = v
+                sum_q = sum_q + 2.0f64 * v
+            }
+        }
+        let inv_q = 1.0f64 / std.f64.max(sum_q, 1e-12f64)
+        zero_f64(mut grad.slice_mut())
+        for i in 0u64..n {
+            let yi = y.row(i)
+            let gi = grad.row_mut(i)
+            for j in 0u64..n {
+                if j == i { continue }
+                let qij = std.f64.max(num.data[i * n + j] * inv_q, 1e-12f64)
+                let mult = 4.0f64 * (exag * p_mat.data[i * n + j] - qij) * num.data[i * n + j]
+                let yj = y.row(j)
+                for c in 0u64..n_components {
+                    gi[c] = std.f64.fma(mult, yi[c] - yj[c], gi[c])
+                }
+            }
+        }
+        for i in 0u64..(n * n_components) {
+            vel.data[i] = mom * vel.data[i] - lr * grad.data[i]
+            y.data[i] = y.data[i] + vel.data[i]
+        }
+        // Recenter embedding
+        for c in 0u64..n_components {
+            let mu: f64 = 0.0f64
+            for i in 0u64..n { mu = mu + y.data[i * n_components + c] }
+            mu = mu / n.to_f64()
+            for i in 0u64..n { y.data[i * n_components + c] = y.data[i * n_components + c] - mu }
+        }
+    }
+    y
+}

@@ -1,0 +1,392 @@
+namespace sklearn
+
+// ============================================================================
+// MLPClassifier (2-layer ReLU MLP in pure Blood f32 AVX2/FMA SIMD + AdamW!)
+// Zero heap allocations inside the training loop!
+// ============================================================================
+priv fn copy_row_f32(src: [f32], s_off: u64, mut dst: [f32], d_off: u64, d: u64) {
+    let c: u64 = 0u64
+    while c + 8u64 <= d {
+        let v = std.simd.f32x8.load_slice(src, s_off + c)
+        std.simd.f32x8.store_slice(v, mut dst, d_off + c)
+        c = c + 8u64
+    }
+    while c < d { dst[d_off + c] = src[s_off + c]; c = c + 1u64 }
+}
+
+priv fn add_bias_relu_f32(mut y: [f32], b: [f32], rows: u64, cols: u64) {
+    for r in 0u64..rows {
+        let off = r * cols
+        let j: u64 = 0u64
+        while j + 8u64 <= cols {
+            let vy = std.simd.f32x8.load_slice(y, off + j)
+            let vb = std.simd.f32x8.load_slice(b, j)
+            let vz = std.simd.f32x8.add(vy, vb)
+            let vr = std.simd.f32x8.max(vz, std.simd.f32x8.splat(0.0f32))
+            std.simd.f32x8.store_slice(vr, mut y, off + j)
+            j = j + 8u64
+        }
+        while j < cols {
+            let v = y[off + j] + b[j]
+            y[off + j] = if v > 0.0f32 { v } else { 0.0f32 }
+            j = j + 1u64
+        }
+    }
+}
+
+priv fn add_bias_f32(mut y: [f32], b: [f32], rows: u64, cols: u64) {
+    for r in 0u64..rows {
+        let off = r * cols
+        for j in 0u64..cols { y[off + j] = y[off + j] + b[j] }
+    }
+}
+
+priv fn relu_bwd_f32(mut grad: [f32], act: [f32]) {
+    for i in 0u64..grad.len() {
+        if act[i] <= 0.0f32 { grad[i] = 0.0f32 }
+    }
+}
+
+priv fn sum_rows_f32(x: [f32], mut out: [f32], rows: u64, cols: u64) {
+    zero_f32(mut out)
+    for r in 0u64..rows {
+        let off = r * cols
+        for j in 0u64..cols { out[j] = out[j] + x[off + j] }
+    }
+}
+
+priv fn ce_grad_f32(logits: [f32], targets: [u64], mut dlogits: [f32], batch: u64, classes: u64) -> f32 {
+    let loss: f32 = 0.0f32
+    let inv_b = 1.0f32 / batch.to_f32()
+    for r in 0u64..batch {
+        let off = r * classes
+        let mx = logits[off]
+        for c in 1u64..classes { if logits[off + c] > mx { mx = logits[off + c] } }
+        let se: f32 = 0.0f32
+        for c in 0u64..classes {
+            let e = std.f32.exp(logits[off + c] - mx)
+            dlogits[off + c] = e
+            se = se + e
+        }
+        let tgt = targets[r]
+        loss = loss - ((logits[off + tgt] - mx) - std.f32.ln(se))
+        let inv_s = 1.0f32 / se
+        for c in 0u64..classes {
+            let p = dlogits[off + c] * inv_s
+            let y = if c == tgt { 1.0f32 } else { 0.0f32 }
+            dlogits[off + c] = (p - y) * inv_b
+        }
+    }
+    loss * inv_b
+}
+
+priv fn adamw_f32(
+    mut p: [f32], g: [f32], mut m: [f32], mut v: [f32],
+    lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, bc1: f32, bc2: f32,
+) {
+    let om1 = 1.0f32 - b1
+    let om2 = 1.0f32 - b2
+    let dec = 1.0f32 - lr * wd
+    let inv_bc1 = 1.0f32 / bc1
+    let inv_bc2 = 1.0f32 / bc2
+    let vb1 = std.simd.f32x8.splat(b1)
+    let vb2 = std.simd.f32x8.splat(b2)
+    let vom1 = std.simd.f32x8.splat(om1)
+    let vom2 = std.simd.f32x8.splat(om2)
+    let vdec = std.simd.f32x8.splat(dec)
+    let vlr_bc1 = std.simd.f32x8.splat(lr * inv_bc1)
+    let v_sqrt_inv_bc2 = std.simd.f32x8.splat(std.f32.sqrt(inv_bc2))
+    let veps = std.simd.f32x8.splat(eps)
+    let n = p.len()
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let vg = std.simd.f32x8.load_slice(g, i)
+        let vm = std.simd.f32x8.fma(vb1, std.simd.f32x8.load_slice(m, i), std.simd.f32x8.mul(vom1, vg))
+        let vv = std.simd.f32x8.fma(vb2, std.simd.f32x8.load_slice(v, i), std.simd.f32x8.mul(vom2, std.simd.f32x8.mul(vg, vg)))
+        std.simd.f32x8.store_slice(vm, mut m, i)
+        std.simd.f32x8.store_slice(vv, mut v, i)
+        let denom = std.simd.f32x8.fma(std.simd.f32x8.sqrt(vv), v_sqrt_inv_bc2, veps)
+        let vp = std.simd.f32x8.load_slice(p, i)
+        let upd = std.simd.f32x8.div(std.simd.f32x8.mul(vlr_bc1, vm), denom)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.mul(vp, vdec), upd), mut p, i)
+        i = i + 8u64
+    }
+    while i < n {
+        let gi = g[i]
+        let mi = b1 * m[i] + om1 * gi
+        let vi = b2 * v[i] + om2 * gi * gi
+        m[i] = mi
+        v[i] = vi
+        p[i] = p[i] * dec - lr * (mi * inv_bc1) / (std.f32.sqrt(vi * inv_bc2) + eps)
+        i = i + 1u64
+    }
+}
+
+pub struct MLPClassifier {
+    pub hidden_size: u64,
+    pub batch_size: u64,
+    pub max_iter: u64,
+    pub learning_rate: f32,
+    pub alpha: f32,
+    pub seed: u64,
+    pub n_features: u64,
+    pub n_classes: u64,
+    pub w1: Vec<f32>,
+    pub b1: Vec<f32>,
+    pub w2: Vec<f32>,
+    pub b2: Vec<f32>,
+    pub last_loss: f32,
+}
+
+pub fn MLPClassifier.new(hidden_size: u64, batch_size: u64, max_iter: u64, learning_rate: f32, seed: u64) -> MLPClassifier {
+    MLPClassifier {
+        hidden_size, batch_size, max_iter, learning_rate, alpha: 1e-4f32, seed,
+        n_features: 0u64, n_classes: 0u64,
+        w1: Vec.new<f32>(), b1: Vec.new<f32>(), w2: Vec.new<f32>(), b2: Vec.new<f32>(),
+        last_loss: 0.0f32,
+    }
+}
+
+pub fn MLPClassifier.fit(mut est: MLPClassifier, x: Matrix, y: [u64]) needs { std.tasks.Tasks } {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    let h_dim = est.hidden_size
+    let bsz = std.num.min(est.batch_size, n)
+    est.n_features = d
+    est.n_classes = nc
+    let xf = x.to_f32()
+    let rng = std.rand.seeded(est.seed)
+
+    // He initialization
+    let s1 = std.f32.sqrt(2.0f32 / d.to_f32())
+    let s2 = std.f32.sqrt(2.0f32 / h_dim.to_f32())
+    let w1: Vec<f32> = Vec.with_capacity<f32>(d * h_dim)
+    for _ in 0u64..(d * h_dim) { w1.push(rng.normal_f32() * s1) }
+    let b1: Vec<f32> = Vec.filled<f32>(h_dim, 0.0f32)
+    let w2: Vec<f32> = Vec.with_capacity<f32>(h_dim * nc)
+    for _ in 0u64..(h_dim * nc) { w2.push(rng.normal_f32() * s2) }
+    let b2: Vec<f32> = Vec.filled<f32>(nc, 0.0f32)
+
+    // Pre-allocated buffers (zero alloc inside epoch/batch loop!)
+    let xb: Vec<f32> = Vec.filled<f32>(bsz * d, 0.0f32)
+    let yb: Vec<u64> = Vec.filled<u64>(bsz, 0u64)
+    let h: Vec<f32> = Vec.filled<f32>(bsz * h_dim, 0.0f32)
+    let logits: Vec<f32> = Vec.filled<f32>(bsz * nc, 0.0f32)
+    let dlogits: Vec<f32> = Vec.filled<f32>(bsz * nc, 0.0f32)
+    let dh: Vec<f32> = Vec.filled<f32>(bsz * h_dim, 0.0f32)
+    let dw2: Vec<f32> = Vec.filled<f32>(h_dim * nc, 0.0f32)
+    let db2: Vec<f32> = Vec.filled<f32>(nc, 0.0f32)
+    let dw1: Vec<f32> = Vec.filled<f32>(d * h_dim, 0.0f32)
+    let db1: Vec<f32> = Vec.filled<f32>(h_dim, 0.0f32)
+
+    let m_w1: Vec<f32> = Vec.filled<f32>(d * h_dim, 0.0f32)
+    let v_w1: Vec<f32> = Vec.filled<f32>(d * h_dim, 0.0f32)
+    let m_b1: Vec<f32> = Vec.filled<f32>(h_dim, 0.0f32)
+    let v_b1: Vec<f32> = Vec.filled<f32>(h_dim, 0.0f32)
+    let m_w2: Vec<f32> = Vec.filled<f32>(h_dim * nc, 0.0f32)
+    let v_w2: Vec<f32> = Vec.filled<f32>(h_dim * nc, 0.0f32)
+    let m_b2: Vec<f32> = Vec.filled<f32>(nc, 0.0f32)
+    let v_b2: Vec<f32> = Vec.filled<f32>(nc, 0.0f32)
+
+    let perm: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { perm.push(i) }
+    let step: u64 = 0u64
+    let b1_c: f32 = 0.9f32
+    let b2_c: f32 = 0.999f32
+    let bc1_pow: f32 = 1.0f32
+    let bc2_pow: f32 = 1.0f32
+    let loss: f32 = 0.0f32
+
+    let ap_buf: Vec<f32> = Vec.filled<f32>(6u64 * 128u64, 0.0f32)
+    let bp_buf: Vec<f32> = Vec.filled<f32>(128u64 * 128u64, 0.0f32)
+
+    for _ep in 0u64..est.max_iter {
+        rng.shuffle<u64>(mut perm.items.slice_mut(0u64, n))
+        let start: u64 = 0u64
+        while start + bsz <= n {
+            for r in 0u64..bsz {
+                let src_r = perm[start + r]
+                let s_off = src_r * d
+                let d_off = r * d
+                copy_row_f32(xf.data.view_of(), s_off, mut xb.items.slice_mut(0u64, bsz * d), d_off, d)
+                yb[r] = y[src_r]
+            }
+            // Forward 1: H = ReLU(X @ W1 + b1)  (128x64 @ 64x128 -> parallel 4x16 f32x8!)
+            matmul_nn_par_f32(xb.view_of(), w1.view_of(), mut h.items.slice_mut(0u64, bsz * h_dim), bsz, d, h_dim)
+            add_bias_relu_f32(mut h.items.slice_mut(0u64, bsz * h_dim), b1.view_of(), bsz, h_dim)
+            // Forward 2: logits = H @ W2 + b2  (small nc -> SIMD f32x8 ikj, no packing!)
+            matmul_nn_f32(h.view_of(), w2.view_of(), mut logits.items.slice_mut(0u64, bsz * nc), bsz, h_dim, nc)
+            add_bias_f32(mut logits.items.slice_mut(0u64, bsz * nc), b2.view_of(), bsz, nc)
+            loss = ce_grad_f32(logits.view_of(), yb.view_of(), mut dlogits.items.slice_mut(0u64, bsz * nc), bsz, nc)
+            // Backward 1: dW2 = H^T @ dlogits (small nc -> SIMD f32x8, no packing!)
+            matmul_tn_f32(h.view_of(), dlogits.view_of(), mut dw2.items.slice_mut(0u64, h_dim * nc), h_dim, bsz, nc)
+            sum_rows_f32(dlogits.view_of(), mut db2.items.slice_mut(0u64, nc), bsz, nc)
+            // Backward 2: dH = dlogits @ W2^T (packed 6x16 f32x8!)
+            sgemm_nt_packed_scratch(dlogits.view_of(), w2.view_of(), mut dh.items.slice_mut(0u64, bsz * h_dim), bsz, nc, h_dim, mut ap_buf.items.slice_mut(0u64, 768u64), mut bp_buf.items.slice_mut(0u64, 16384u64))
+            relu_bwd_f32(mut dh.items.slice_mut(0u64, bsz * h_dim), h.view_of())
+            // Backward 3: dW1 = X^T @ dH (parallel packed 6x16 f32x8!)
+            sgemm_tn_packed_par(xb.view_of(), dh.view_of(), mut dw1.items.slice_mut(0u64, d * h_dim), d, bsz, h_dim)
+            sum_rows_f32(dh.view_of(), mut db1.items.slice_mut(0u64, h_dim), bsz, h_dim)
+
+            step = step + 1u64
+            bc1_pow = bc1_pow * b1_c
+            bc2_pow = bc2_pow * b2_c
+            let bc1 = 1.0f32 - bc1_pow
+            let bc2 = 1.0f32 - bc2_pow
+            adamw_f32(mut w1.items.slice_mut(0u64, d * h_dim), dw1.view_of(), mut m_w1.items.slice_mut(0u64, d * h_dim), mut v_w1.items.slice_mut(0u64, d * h_dim), est.learning_rate, b1_c, b2_c, 1e-8f32, est.alpha, bc1, bc2)
+            adamw_f32(mut b1.items.slice_mut(0u64, h_dim), db1.view_of(), mut m_b1.items.slice_mut(0u64, h_dim), mut v_b1.items.slice_mut(0u64, h_dim), est.learning_rate, b1_c, b2_c, 1e-8f32, 0.0f32, bc1, bc2)
+            adamw_f32(mut w2.items.slice_mut(0u64, h_dim * nc), dw2.view_of(), mut m_w2.items.slice_mut(0u64, h_dim * nc), mut v_w2.items.slice_mut(0u64, h_dim * nc), est.learning_rate, b1_c, b2_c, 1e-8f32, est.alpha, bc1, bc2)
+            adamw_f32(mut b2.items.slice_mut(0u64, nc), db2.view_of(), mut m_b2.items.slice_mut(0u64, nc), mut v_b2.items.slice_mut(0u64, nc), est.learning_rate, b1_c, b2_c, 1e-8f32, 0.0f32, bc1, bc2)
+            start = start + bsz
+        }
+    }
+    est.w1 = w1; est.b1 = b1; est.w2 = w2; est.b2 = b2; est.last_loss = loss
+}
+
+pub fn MLPClassifier.predict(est: MLPClassifier, x: Matrix) -> Vec<u64> needs { std.tasks.Tasks } {
+    let m = x.rows
+    let d = est.n_features
+    let h_dim = est.hidden_size
+    let nc = est.n_classes
+    let xf = x.to_f32()
+    let h: Vec<f32> = Vec.filled<f32>(m * h_dim, 0.0f32)
+    let logits: Vec<f32> = Vec.filled<f32>(m * nc, 0.0f32)
+    matmul_nn_par_f32(xf.view(), est.w1.view_of(), mut h.items.slice_mut(0u64, m * h_dim), m, d, h_dim)
+    add_bias_relu_f32(mut h.items.slice_mut(0u64, m * h_dim), est.b1.view_of(), m, h_dim)
+    matmul_nn_f32(h.view_of(), est.w2.view_of(), mut logits.items.slice_mut(0u64, m * nc), m, h_dim, nc)
+    add_bias_f32(mut logits.items.slice_mut(0u64, m * nc), est.b2.view_of(), m, nc)
+    let out: Vec<u64> = Vec.with_capacity<u64>(m)
+    for r in 0u64..m {
+        let off = r * nc
+        let best_k: u64 = 0u64
+        let best_v = logits[off]
+        for c in 1u64..nc {
+            if logits[off + c] > best_v { best_v = logits[off + c]; best_k = c }
+        }
+        out.push(best_k)
+    }
+    out
+}
+
+// ============================================================================
+// MLPRegressor (2-layer ReLU f32 AVX2/FMA + AdamW!)
+// ============================================================================
+pub struct MLPRegressor {
+    pub hidden_size: u64,
+    pub batch_size: u64,
+    pub max_iter: u64,
+    pub learning_rate: f32,
+    pub alpha: f32,
+    pub seed: u64,
+    pub n_features: u64,
+    pub w1: Vec<f32>,
+    pub b1: Vec<f32>,
+    pub w2: Vec<f32>,
+    pub b2: f32,
+}
+
+pub fn MLPRegressor.new(hidden_size: u64, batch_size: u64, max_iter: u64, learning_rate: f32, seed: u64) -> MLPRegressor {
+    MLPRegressor {
+        hidden_size, batch_size, max_iter, learning_rate, alpha: 1e-4f32, seed,
+        n_features: 0u64, w1: Vec.new<f32>(), b1: Vec.new<f32>(), w2: Vec.new<f32>(), b2: 0.0f32,
+    }
+}
+
+pub fn MLPRegressor.fit(mut est: MLPRegressor, x: Matrix, y: [f64]) needs { std.tasks.Tasks } {
+    let n = x.rows
+    let d = x.cols
+    let h_dim = est.hidden_size
+    let bsz = std.num.min(est.batch_size, n)
+    est.n_features = d
+    let xf = x.to_f32()
+    let rng = std.rand.seeded(est.seed)
+    let s1 = std.f32.sqrt(2.0f32 / d.to_f32())
+    let s2 = std.f32.sqrt(2.0f32 / h_dim.to_f32())
+    let w1: Vec<f32> = Vec.with_capacity<f32>(d * h_dim)
+    for _ in 0u64..(d * h_dim) { w1.push(rng.normal_f32() * s1) }
+    let b1: Vec<f32> = Vec.filled<f32>(h_dim, 0.0f32)
+    let w2: Vec<f32> = Vec.with_capacity<f32>(h_dim)
+    for _ in 0u64..h_dim { w2.push(rng.normal_f32() * s2) }
+    let b2: Vec<f32> = [0.0f32]
+
+    let xb: Vec<f32> = Vec.filled<f32>(bsz * d, 0.0f32)
+    let yb: Vec<f32> = Vec.filled<f32>(bsz, 0.0f32)
+    let h: Vec<f32> = Vec.filled<f32>(bsz * h_dim, 0.0f32)
+    let pred: Vec<f32> = Vec.filled<f32>(bsz, 0.0f32)
+    let dp: Vec<f32> = Vec.filled<f32>(bsz, 0.0f32)
+    let dh: Vec<f32> = Vec.filled<f32>(bsz * h_dim, 0.0f32)
+    let dw2: Vec<f32> = Vec.filled<f32>(h_dim, 0.0f32)
+    let db2: Vec<f32> = [0.0f32]
+    let dw1: Vec<f32> = Vec.filled<f32>(d * h_dim, 0.0f32)
+    let db1: Vec<f32> = Vec.filled<f32>(h_dim, 0.0f32)
+    let m_w1: Vec<f32> = Vec.filled<f32>(d * h_dim, 0.0f32)
+    let v_w1: Vec<f32> = Vec.filled<f32>(d * h_dim, 0.0f32)
+    let m_b1: Vec<f32> = Vec.filled<f32>(h_dim, 0.0f32)
+    let v_b1: Vec<f32> = Vec.filled<f32>(h_dim, 0.0f32)
+    let m_w2: Vec<f32> = Vec.filled<f32>(h_dim, 0.0f32)
+    let v_w2: Vec<f32> = Vec.filled<f32>(h_dim, 0.0f32)
+    let m_b2: Vec<f32> = [0.0f32]
+    let v_b2: Vec<f32> = [0.0f32]
+
+    let perm: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { perm.push(i) }
+    let bc1_pow: f32 = 1.0f32
+    let bc2_pow: f32 = 1.0f32
+    let inv_b = 2.0f32 / bsz.to_f32()
+
+    for _ep in 0u64..est.max_iter {
+        rng.shuffle<u64>(mut perm.items.slice_mut(0u64, n))
+        let start: u64 = 0u64
+        while start + bsz <= n {
+            for r in 0u64..bsz {
+                let sr = perm[start + r]
+                let s_off = sr * d
+                let d_off = r * d
+                for c in 0u64..d { xb[d_off + c] = xf.data[s_off + c] }
+                yb[r] = y[sr].to_f32()
+            }
+            matmul_nn_par_f32(xb.view_of(), w1.view_of(), mut h.items.slice_mut(0u64, bsz * h_dim), bsz, d, h_dim)
+            add_bias_relu_f32(mut h.items.slice_mut(0u64, bsz * h_dim), b1.view_of(), bsz, h_dim)
+            matmul_nn_f32(h.view_of(), w2.view_of(), mut pred.items.slice_mut(0u64, bsz), bsz, h_dim, 1u64)
+            let s_dp: f32 = 0.0f32
+            for r in 0u64..bsz {
+                let d_r = (pred[r] + b2[0u64] - yb[r]) * inv_b
+                dp[r] = d_r
+                s_dp = s_dp + d_r
+            }
+            db2[0u64] = s_dp
+            matmul_tn_f32(h.view_of(), dp.view_of(), mut dw2.items.slice_mut(0u64, h_dim), h_dim, bsz, 1u64)
+            matmul_nt_f32(dp.view_of(), w2.view_of(), mut dh.items.slice_mut(0u64, bsz * h_dim), bsz, 1u64, h_dim)
+            relu_bwd_f32(mut dh.items.slice_mut(0u64, bsz * h_dim), h.view_of())
+            sgemm_tn_packed_par(xb.view_of(), dh.view_of(), mut dw1.items.slice_mut(0u64, d * h_dim), d, bsz, h_dim)
+            sum_rows_f32(dh.view_of(), mut db1.items.slice_mut(0u64, h_dim), bsz, h_dim)
+
+            bc1_pow = bc1_pow * 0.9f32
+            bc2_pow = bc2_pow * 0.999f32
+            let bc1 = 1.0f32 - bc1_pow
+            let bc2 = 1.0f32 - bc2_pow
+            adamw_f32(mut w1.items.slice_mut(0u64, d * h_dim), dw1.view_of(), mut m_w1.items.slice_mut(0u64, d * h_dim), mut v_w1.items.slice_mut(0u64, d * h_dim), est.learning_rate, 0.9f32, 0.999f32, 1e-8f32, est.alpha, bc1, bc2)
+            adamw_f32(mut b1.items.slice_mut(0u64, h_dim), db1.view_of(), mut m_b1.items.slice_mut(0u64, h_dim), mut v_b1.items.slice_mut(0u64, h_dim), est.learning_rate, 0.9f32, 0.999f32, 1e-8f32, 0.0f32, bc1, bc2)
+            adamw_f32(mut w2.items.slice_mut(0u64, h_dim), dw2.view_of(), mut m_w2.items.slice_mut(0u64, h_dim), mut v_w2.items.slice_mut(0u64, h_dim), est.learning_rate, 0.9f32, 0.999f32, 1e-8f32, est.alpha, bc1, bc2)
+            adamw_f32(mut b2.items.slice_mut(0u64, 1u64), db2.view_of(), mut m_b2.items.slice_mut(0u64, 1u64), mut v_b2.items.slice_mut(0u64, 1u64), est.learning_rate, 0.9f32, 0.999f32, 1e-8f32, 0.0f32, bc1, bc2)
+            start = start + bsz
+        }
+    }
+    est.w1 = w1; est.b1 = b1; est.w2 = w2; est.b2 = b2[0u64]
+}
+
+pub fn MLPRegressor.predict(est: MLPRegressor, x: Matrix) -> Vec<f64> needs { std.tasks.Tasks } {
+    let m = x.rows
+    let d = est.n_features
+    let h_dim = est.hidden_size
+    let xf = x.to_f32()
+    let h: Vec<f32> = Vec.filled<f32>(m * h_dim, 0.0f32)
+    let pred: Vec<f32> = Vec.filled<f32>(m, 0.0f32)
+    matmul_nn_par_f32(xf.view(), est.w1.view_of(), mut h.items.slice_mut(0u64, m * h_dim), m, d, h_dim)
+    add_bias_relu_f32(mut h.items.slice_mut(0u64, m * h_dim), est.b1.view_of(), m, h_dim)
+    matmul_nn_par_f32(h.view_of(), est.w2.view_of(), mut pred.items.slice_mut(0u64, m), m, h_dim, 1u64)
+    let out: Vec<f64> = Vec.with_capacity<f64>(m)
+    for r in 0u64..m { out.push((pred[r] + est.b2).to_f64()) }
+    out
+}

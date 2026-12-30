@@ -1,0 +1,24 @@
+# Compiled native binaries
+/blood_sklearn_cpu
+/blood_sklearn_gpu
+*.o
+*.a
+*.so
+
+# Generated binary datasets (~171 MB; regenerate with python3 scripts/export_datasets.py)
+/scripts/data/*.bin
+
+# Blood build / cache artifacts
+.blood/
+.blood-cache/
+target/
+build/
+
+# Python cache
+__pycache__/
+*.pyc
+.venv/
+
+# OS / editor clutter
+.DS_Store
+*.swp

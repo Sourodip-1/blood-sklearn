@@ -1,0 +1,86 @@
+namespace sklearn
+
+// ============================================================================
+// Composable ML Pipelines (StandardScaler -> PCA -> Estimator, etc.)
+// ============================================================================
+pub struct ScalerPcaLogReg {
+    pub scaler: StandardScaler,
+    pub pca: PCA,
+    pub clf: LogisticRegression,
+}
+
+pub fn ScalerPcaLogReg.new(n_components: u64, c_reg: f64, max_iter: u64) -> ScalerPcaLogReg {
+    ScalerPcaLogReg {
+        scaler: StandardScaler.new(),
+        pca: PCA.new(n_components),
+        clf: LogisticRegression.new(c_reg, max_iter, 1e-4f64),
+    }
+}
+
+pub fn ScalerPcaLogReg.fit(mut est: ScalerPcaLogReg, x: Matrix, y: [u64]) needs { std.tasks.Tasks } {
+    let xs = est.scaler.fit_transform(x)
+    let xp = est.pca.fit_transform(xs, 42u64)
+    est.clf.fit(xp, y)
+}
+
+pub fn ScalerPcaLogReg.predict(est: ScalerPcaLogReg, x: Matrix) -> Vec<u64> needs { std.tasks.Tasks } {
+    let xs = est.scaler.transform(x)
+    let xp = est.pca.transform(xs)
+    est.clf.predict(xp)
+}
+
+// End-to-end Imputer -> Scaler -> Poly(deg=2) -> Ridge pipeline
+pub struct ImputeScalePolyRidge {
+    pub imputer: SimpleImputer,
+    pub scaler: StandardScaler,
+    pub poly: PolynomialFeatures,
+    pub model: Ridge,
+}
+
+pub fn ImputeScalePolyRidge.new(alpha: f64) -> ImputeScalePolyRidge {
+    ImputeScalePolyRidge {
+        imputer: SimpleImputer.new(.Mean, 0.0f64),
+        scaler: StandardScaler.new(),
+        poly: PolynomialFeatures.new(2u64, false, false),
+        model: Ridge.new(alpha, true),
+    }
+}
+
+pub fn ImputeScalePolyRidge.fit(mut est: ImputeScalePolyRidge, x: Matrix, y: [f64]) needs { std.tasks.Tasks } fails { SklearnError } {
+    let xi = est.imputer.fit_transform(x)
+    let xp = est.poly.fit_transform(xi)
+    let xs = est.scaler.fit_transform(xp)
+    est.model.fit(xs, y)?
+}
+
+pub fn ImputeScalePolyRidge.predict(est: ImputeScalePolyRidge, x: Matrix) -> Vec<f64> {
+    let xi = est.imputer.transform(x)
+    let poly_copy = PolynomialFeatures.new(est.poly.degree, est.poly.interaction_only, est.poly.include_bias)
+    let xp = poly_copy.fit_transform(xi)
+    let xs = est.scaler.transform(xp)
+    est.model.predict(xs)
+}
+
+// 5-fold Stratified Cross-Validation helper for LogisticRegression
+pub fn cross_val_logreg(x: Matrix, y: [u64], n_splits: u64, c_reg: f64, seed: u64) -> Vec<f64> {
+    let folds = stratified_kfold_splits(y, n_splits, seed)
+    let scores: Vec<f64> = Vec.with_capacity<f64>(folds.len())
+    for f in 0u64..folds.len() {
+        let tr = folds[f].train_idx.view_of()
+        let va = folds[f].val_idx.view_of()
+        let x_tr = x.take_rows(tr)
+        let x_va = x.take_rows(va)
+        let y_tr: Vec<u64> = Vec.with_capacity<u64>(tr.len())
+        let y_va: Vec<u64> = Vec.with_capacity<u64>(va.len())
+        for i in 0u64..tr.len() { y_tr.push(y[tr[i]]) }
+        for i in 0u64..va.len() { y_va.push(y[va[i]]) }
+        let sc = StandardScaler.new()
+        let x_tr_s = sc.fit_transform(x_tr)
+        let x_va_s = sc.transform(x_va)
+        let clf = LogisticRegression.new(c_reg, 200u64, 1e-4f64)
+        clf.fit(x_tr_s, y_tr.view_of())
+        let preds = clf.predict(x_va_s)
+        scores.push(accuracy_score(y_va.view_of(), preds.view_of()))
+    }
+    scores
+}

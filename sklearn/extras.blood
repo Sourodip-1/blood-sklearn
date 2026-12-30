@@ -1,0 +1,412 @@
+namespace sklearn
+
+// ============================================================================
+// DummyClassifier & DummyRegressor (baseline estimators)
+// ============================================================================
+pub struct DummyClassifier {
+    pub most_frequent: u64,
+}
+
+pub fn DummyClassifier.fit(x: Matrix, y: [u64]) -> DummyClassifier {
+    let _ = x.rows
+    let nc = num_classes(y)
+    let cnts: Vec<u64> = Vec.filled<u64>(nc, 0u64)
+    for i in 0u64..y.len() { cnts[y[i]] = cnts[y[i]] + 1u64 }
+    DummyClassifier { most_frequent: argmax_u64(cnts.view_of()) }
+}
+
+pub fn DummyClassifier.predict(est: DummyClassifier, x: Matrix) -> Vec<u64> {
+    Vec.filled<u64>(x.rows, est.most_frequent)
+}
+
+pub struct DummyRegressor {
+    pub mean_val: f64,
+}
+
+pub fn DummyRegressor.fit(x: Matrix, y: [f64]) -> DummyRegressor {
+    let _ = x.rows
+    DummyRegressor { mean_val: mean_f64(y) }
+}
+
+pub fn DummyRegressor.predict(est: DummyRegressor, x: Matrix) -> Vec<f64> {
+    Vec.filled<f64>(x.rows, est.mean_val)
+}
+
+// ============================================================================
+// GradientBoostingClassifier (binary log-loss boosting)
+// ============================================================================
+pub struct GradientBoostingClassifier {
+    pub n_estimators: u64,
+    pub learning_rate: f64,
+    pub max_depth: u64,
+    pub base_score: f64,
+    pub trees: Vec<DecisionTreeRegressor>,
+}
+
+pub fn GradientBoostingClassifier.new(n_estimators: u64, learning_rate: f64, max_depth: u64) -> GradientBoostingClassifier {
+    GradientBoostingClassifier {
+        n_estimators, learning_rate, max_depth, base_score: 0.0f64,
+        trees: Vec.new<DecisionTreeRegressor>(),
+    }
+}
+
+pub fn GradientBoostingClassifier.fit(mut est: GradientBoostingClassifier, x: Matrix, y: [u64]) {
+    let n = x.rows
+    let xt = x.transpose()
+    let pos: f64 = 0.0f64
+    for i in 0u64..n { if y[i] == 1u64 { pos = pos + 1.0f64 } }
+    let p0 = std.f64.clamp(pos / n.to_f64(), 1e-6f64, 1.0f64 - 1e-6f64)
+    let b0 = std.f64.ln(p0 / (1.0f64 - p0))
+    let raw: Vec<f64> = Vec.filled<f64>(n, b0)
+    let res: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    let trees: Vec<DecisionTreeRegressor> = Vec.with_capacity<DecisionTreeRegressor>(est.n_estimators)
+
+    for t in 0u64..est.n_estimators {
+        for i in 0u64..n {
+            let yi = if y[i] == 1u64 { 1.0f64 } else { 0.0f64 }
+            res[i] = yi - sigmoid(raw[i])
+            idx[i] = i
+        }
+        let tree = DecisionTreeRegressor.new(est.max_depth, 2u64, 1u64, 0u64, 100u64 + t)
+        tree.fit_indices(xt, res.view_of(), mut idx.items.slice_mut(0u64, n))
+        for i in 0u64..n {
+            raw[i] = raw[i] + est.learning_rate * tree.predict_one(x.row(i))
+        }
+        trees.push(tree)
+    }
+    est.base_score = b0
+    est.trees = trees
+}
+
+pub fn GradientBoostingClassifier.predict_proba_pos(est: GradientBoostingClassifier, x: Matrix) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(x.rows)
+    for r in 0u64..x.rows {
+        let row = x.row(r)
+        let s = est.base_score
+        for t in 0u64..est.trees.len() {
+            s = s + est.learning_rate * est.trees[t].predict_one(row)
+        }
+        out.push(sigmoid(s))
+    }
+    out
+}
+
+pub fn GradientBoostingClassifier.predict(est: GradientBoostingClassifier, x: Matrix) -> Vec<u64> {
+    let ps = est.predict_proba_pos(x)
+    let out: Vec<u64> = Vec.with_capacity<u64>(ps.len())
+    for i in 0u64..ps.len() { out.push(if ps[i] >= 0.5f64 { 1u64 } else { 0u64 }) }
+    out
+}
+
+// ============================================================================
+// MeanShift Clustering (flat-kernel bandwidth mode seeking)
+// ============================================================================
+pub fn mean_shift_fit_predict(x: Matrix, bandwidth: f64, max_iter: u64) -> (Matrix, Vec<u64>) {
+    let n = x.rows
+    let d = x.cols
+    let bw2 = bandwidth * bandwidth
+    let pts = Matrix.clone_mat(x)
+    let next_pt: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for _ in 0u64..max_iter {
+        let max_shift: f64 = 0.0f64
+        for i in 0u64..n {
+            let p = pts.row(i)
+            zero_f64(mut next_pt.items.slice_mut(0u64, d))
+            let cnt: f64 = 0.0f64
+            for j in 0u64..n {
+                let xj = x.row(j)
+                if sq_dist_f64(p, xj) <= bw2 {
+                    axpy_f64(1.0f64, xj, mut next_pt.items.slice_mut(0u64, d))
+                    cnt = cnt + 1.0f64
+                }
+            }
+            if cnt > 0.0f64 {
+                scal_f64(1.0f64 / cnt, mut next_pt.items.slice_mut(0u64, d))
+                let sh = std.f64.sqrt(sq_dist_f64(p, next_pt.view_of()))
+                if sh > max_shift { max_shift = sh }
+                let pm = pts.row_mut(i)
+                for c in 0u64..d { pm[c] = next_pt[c] }
+            }
+        }
+        if max_shift < 1e-3f64 * bandwidth { break }
+    }
+    // Merge close modes into cluster centers
+    let centers: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    let labels: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let p = pts.row(i)
+        let matched = false
+        let cid: u64 = 0u64
+        for c in 0u64..centers.len() {
+            if sq_dist_f64(p, centers[c].view_of()) <= bw2 {
+                matched = true
+                cid = c
+                break
+            }
+        }
+        if !matched {
+            cid = centers.len()
+            centers.push(p.to_vec())
+        }
+        labels.push(cid)
+    }
+    let cmat = Matrix.zeros(centers.len(), d)
+    for c in 0u64..centers.len() {
+        for j in 0u64..d { cmat.data[c * d + j] = centers[c][j] }
+    }
+    (cmat, labels)
+}
+
+// ============================================================================
+// FactorAnalysis (EM latent factor model)
+// ============================================================================
+pub struct FactorAnalysis {
+    pub n_components: u64,
+    pub max_iter: u64,
+    pub mean: Vec<f64>,
+    pub components: Matrix, // [k, d]
+    pub noise_var: Vec<f64>,
+}
+
+pub fn FactorAnalysis.new(n_components: u64, max_iter: u64) -> FactorAnalysis {
+    FactorAnalysis {
+        n_components, max_iter, mean: Vec.new<f64>(),
+        components: Matrix.zeros(0u64, 0u64), noise_var: Vec.new<f64>(),
+    }
+}
+
+pub fn FactorAnalysis.fit(mut est: FactorAnalysis, x: Matrix, seed: u64) needs { std.tasks.Tasks } fails { SklearnError } {
+    let n = x.rows
+    let d = x.cols
+    let k = std.num.min(est.n_components, d)
+    let (xc, mu) = center_x_only(x)
+    let cov = gram_xtx_par_f64(xc.view(), n, d)
+    scal_f64(1.0f64 / n.to_f64(), mut cov.slice_mut())
+    let psi: Vec<f64> = Vec.with_capacity<f64>(d)
+    for j in 0u64..d { psi.push(std.f64.max(cov.data[j * d + j], 1e-4f64)) }
+    let rng = std.rand.seeded(seed)
+    let w = Matrix.zeros(d, k)
+    for i in 0u64..(d * k) { w.data[i] = rng.normal() * 0.1f64 }
+
+    for _ in 0u64..est.max_iter {
+        // M = (I + W^T Psi^-1 W)^-1
+        let m_mat = Matrix.identity(k)
+        for a in 0u64..k {
+            for b in a..k {
+                let s: f64 = 0.0f64
+                for j in 0u64..d { s = s + w.data[j * k + a] * w.data[j * k + b] / psi[j] }
+                m_mat.data[a * k + b] = m_mat.data[a * k + b] + s
+                if a != b { m_mat.data[b * k + a] = s }
+            }
+        }
+        let l_m = cholesky_jitter(m_mat.view(), k)?
+        let m_inv = cholesky_inv(l_m.view_of(), k)
+        // G = M^-1 W^T Psi^-1 ([k, d])
+        let wt_p = Matrix.zeros(k, d)
+        for a in 0u64..k {
+            for j in 0u64..d { wt_p.data[a * d + j] = w.data[j * k + a] / psi[j] }
+        }
+        let g_mat = matmul_mat(m_inv, wt_p)
+        // E[z x^T] = G S ([k, d]), E[z z^T] = G S G^T + M^-1 ([k, k])
+        let gs = matmul_mat(g_mat, cov)
+        let gt = g_mat.transpose()
+        let ezz = matmul_mat(gs, gt)
+        for i in 0u64..(k * k) { ezz.data[i] = ezz.data[i] + m_inv.data[i] }
+        // W_new = (E[z x^T])^T (E[z z^T])^-1
+        let l_e = cholesky_jitter(ezz.view(), k)?
+        let ezz_inv = cholesky_inv(l_e.view_of(), k)
+        let gst = gs.transpose()
+        w = matmul_mat(gst, ezz_inv)
+        // Psi_new = diag(S - W E[z x^T])
+        for j in 0u64..d {
+            let s_val = cov.data[j * d + j]
+            let proj: f64 = 0.0f64
+            for a in 0u64..k { proj = proj + w.data[j * k + a] * gs.data[a * d + j] }
+            psi[j] = std.f64.max(s_val - proj, 1e-4f64)
+        }
+    }
+    est.mean = mu
+    est.components = w.transpose()
+    est.noise_var = psi
+}
+
+// ============================================================================
+// Isomap (k-NN geodesic distances + Floyd-Warshall + classical MDS!)
+// ============================================================================
+pub fn isomap_fit_transform(x: Matrix, n_neighbors: u64, n_components: u64) -> Matrix needs { std.tasks.Tasks } {
+    let n = x.rows
+    let k = std.num.min(n_neighbors, n - 1u64)
+    let d2 = pairwise_sq_dist_par_f64(x, x)
+    let big: f64 = 1e18f64
+    let geo = Matrix.filled(n, n, big)
+    for i in 0u64..n {
+        geo.data[i * n + i] = 0.0f64
+        let order = argsort_f64(d2.row(i))
+        for t in 1u64..(k + 1u64) {
+            let nb = order[t]
+            let dist = std.f64.sqrt(std.f64.max(d2.data[i * n + nb], 0.0f64))
+            geo.data[i * n + nb] = dist
+            geo.data[nb * n + i] = dist
+        }
+    }
+    // Floyd-Warshall shortest paths
+    for m in 0u64..n {
+        for i in 0u64..n {
+            let dim = geo.data[i * n + m]
+            if dim >= big * 0.5f64 { continue }
+            for j in 0u64..n {
+                let cand = dim + geo.data[m * n + j]
+                if cand < geo.data[i * n + j] { geo.data[i * n + j] = cand }
+            }
+        }
+    }
+    // Classical MDS: double-center -0.5 * D^2
+    let row_m: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let grand: f64 = 0.0f64
+    for i in 0u64..n {
+        for j in 0u64..n {
+            let g = geo.data[i * n + j]
+            let v = if g >= big * 0.5f64 { 0.0f64 } else { g * g }
+            geo.data[i * n + j] = v
+            row_m[i] = row_m[i] + v
+        }
+        row_m[i] = row_m[i] / n.to_f64()
+        grand = grand + row_m[i]
+    }
+    grand = grand / n.to_f64()
+    let b_mat = Matrix.zeros(n, n)
+    for i in 0u64..n {
+        for j in 0u64..n {
+            b_mat.data[i * n + j] = -0.5f64 * (geo.data[i * n + j] - row_m[i] - row_m[j] + grand)
+        }
+    }
+    let (evals, evecs) = eigh_jacobi(b_mat.view(), n, 60u64)
+    let out = Matrix.zeros(n, n_components)
+    for c in 0u64..n_components {
+        let sc = if evals[c] > 0.0f64 { std.f64.sqrt(evals[c]) } else { 0.0f64 }
+        for i in 0u64..n { out.data[i * n_components + c] = evecs.data[i * n + c] * sc }
+    }
+    out
+}
+
+// ============================================================================
+// BernoulliRBM (CD-1 Contrastive Divergence unsupervised feature extractor)
+// ============================================================================
+pub struct BernoulliRBM {
+    pub n_hidden: u64,
+    pub learning_rate: f64,
+    pub n_iter: u64,
+    pub weights: Matrix, // [n_hidden, n_visible]
+    pub h_bias: Vec<f64>,
+    pub v_bias: Vec<f64>,
+}
+
+pub fn BernoulliRBM.new(n_hidden: u64, learning_rate: f64, n_iter: u64) -> BernoulliRBM {
+    BernoulliRBM {
+        n_hidden, learning_rate, n_iter,
+        weights: Matrix.zeros(0u64, 0u64), h_bias: Vec.new<f64>(), v_bias: Vec.new<f64>(),
+    }
+}
+
+pub fn BernoulliRBM.fit(mut est: BernoulliRBM, x: Matrix, seed: u64) {
+    let n = x.rows
+    let nv = x.cols
+    let nh = est.n_hidden
+    let rng = std.rand.seeded(seed)
+    let w = Matrix.zeros(nh, nv)
+    for i in 0u64..(nh * nv) { w.data[i] = rng.normal() * 0.01f64 }
+    let hb: Vec<f64> = Vec.filled<f64>(nh, 0.0f64)
+    let vb: Vec<f64> = Vec.filled<f64>(nv, 0.0f64)
+    let h0_p: Vec<f64> = Vec.filled<f64>(nh, 0.0f64)
+    let h0_s: Vec<f64> = Vec.filled<f64>(nh, 0.0f64)
+    let v1_p: Vec<f64> = Vec.filled<f64>(nv, 0.0f64)
+    let h1_p: Vec<f64> = Vec.filled<f64>(nh, 0.0f64)
+    let lr = est.learning_rate
+
+    for _ in 0u64..est.n_iter {
+        for r in 0u64..n {
+            let v0 = x.row(r)
+            for j in 0u64..nh {
+                let p = sigmoid(dot_f64(w.row(j), v0) + hb[j])
+                h0_p[j] = p
+                h0_s[j] = if rng.unit() < p { 1.0f64 } else { 0.0f64 }
+            }
+            for i in 0u64..nv {
+                let act = vb[i]
+                for j in 0u64..nh { act = std.f64.fma(w.data[j * nv + i], h0_s[j], act) }
+                v1_p[i] = sigmoid(act)
+            }
+            for j in 0u64..nh {
+                h1_p[j] = sigmoid(dot_f64(w.row(j), v1_p.view_of()) + hb[j])
+            }
+            for j in 0u64..nh {
+                let wrow = w.row_mut(j)
+                let hp0 = h0_p[j]
+                let hp1 = h1_p[j]
+                for i in 0u64..nv {
+                    wrow[i] = wrow[i] + lr * (hp0 * v0[i] - hp1 * v1_p[i])
+                }
+                hb[j] = hb[j] + lr * (hp0 - hp1)
+            }
+            for i in 0u64..nv {
+                vb[i] = vb[i] + lr * (v0[i] - v1_p[i])
+            }
+        }
+    }
+    est.weights = w; est.h_bias = hb; est.v_bias = vb
+}
+
+pub fn BernoulliRBM.transform(est: BernoulliRBM, x: Matrix) -> Matrix {
+    let nh = est.n_hidden
+    let out = Matrix.zeros(x.rows, nh)
+    for r in 0u64..x.rows {
+        let row = x.row(r)
+        for j in 0u64..nh {
+            out.data[r * nh + j] = sigmoid(dot_f64(est.weights.row(j), row) + est.h_bias[j])
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Cosine Similarity Matrix & QuantileTransformer (rank uniform)
+// ============================================================================
+pub fn cosine_similarity(a: Matrix, b: Matrix) -> Matrix needs { std.tasks.Tasks } {
+    let an = normalize_rows(a, .L2)
+    let bn = normalize_rows(b, .L2)
+    let out = Matrix.zeros(a.rows, b.rows)
+    matmul_nt_par_f64(an.view(), bn.view(), mut out.slice_mut(), a.rows, a.cols, b.rows)
+    out
+}
+
+pub fn quantile_transform_uniform(x: Matrix) -> Matrix {
+    let n = x.rows
+    let d = x.cols
+    let out = Matrix.zeros(n, d)
+    let col: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let denom = std.f64.max((n - 1u64).to_f64(), 1.0f64)
+    for c in 0u64..d {
+        for r in 0u64..n { col[r] = x.data[r * d + c] }
+        let order = argsort_f64(col.view_of())
+        for rank in 0u64..n {
+            out.data[order[rank] * d + c] = rank.to_f64() / denom
+        }
+    }
+    out
+}
+
+// ============================================================================
+// VotingRegressor & BaggingClassifier
+// ============================================================================
+pub fn average_predictions(preds: [Vec<f64>]) -> Vec<f64> {
+    let m = preds[0u64].len()
+    let k = preds.len()
+    let out: Vec<f64> = Vec.filled<f64>(m, 0.0f64)
+    for j in 0u64..k {
+        for i in 0u64..m { out[i] = out[i] + preds[j][i] }
+    }
+    scal_f64(1.0f64 / k.to_f64(), mut out.items.slice_mut(0u64, m))
+    out
+}

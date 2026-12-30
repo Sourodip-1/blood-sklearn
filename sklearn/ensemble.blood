@@ -1,0 +1,962 @@
+namespace sklearn
+
+// ============================================================================
+// RandomForestClassifier & ExtraTreesClassifier (parallel across CPU cores!)
+// ============================================================================
+pub struct RandomForestClassifier {
+    pub n_estimators: u64,
+    pub max_depth: u64,
+    pub min_samples_split: u64,
+    pub min_samples_leaf: u64,
+    pub max_features: u64, // 0 = sqrt(d)
+    pub extra_trees: bool,
+    pub bootstrap: bool,
+    pub seed: u64,
+    pub n_classes: u64,
+    pub n_features: u64,
+    pub trees: Vec<DecisionTreeClassifier>,
+    pub feature_importances: Vec<f64>,
+}
+
+pub fn RandomForestClassifier.new(n_estimators: u64, max_depth: u64, seed: u64) -> RandomForestClassifier {
+    RandomForestClassifier {
+        n_estimators, max_depth, min_samples_split: 2u64, min_samples_leaf: 1u64,
+        max_features: 0u64, extra_trees: false, bootstrap: true, seed,
+        n_classes: 0u64, n_features: 0u64,
+        trees: Vec.new<DecisionTreeClassifier>(), feature_importances: Vec.new<f64>(),
+    }
+}
+
+pub fn RandomForestClassifier.fit(mut est: RandomForestClassifier, x: Matrix, y: [u64]) needs { std.tasks.Tasks } {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    est.n_features = d
+    let mf = if est.max_features == 0u64 {
+        std.num.max(1u64, std.f64.sqrt(d.to_f64()).to_u64())
+    } else {
+        est.max_features
+    }
+    let xt = x.transpose()
+    let tree_ids: Vec<u64> = Vec.with_capacity<u64>(est.n_estimators)
+    for t in 0u64..est.n_estimators { tree_ids.push(t) }
+    let base_seed = est.seed
+    let md = est.max_depth
+    let ms = est.min_samples_split
+    let ml = est.min_samples_leaf
+    let et = est.extra_trees
+    let bs = est.bootstrap
+
+    let built = std.tasks.par_map_dynamic<u64, DecisionTreeClassifier>(tree_ids.view_of(), 2u64) { tid =>
+        let t_seed = base_seed + tid * 1_000_003u64 + 17u64
+        let rng = std.rand.seeded(t_seed)
+        let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+        if bs {
+            for _ in 0u64..n { idx.push(rng.below(n)) }
+        } else {
+            for i in 0u64..n { idx.push(i) }
+        }
+        let tree = DecisionTreeClassifier.new(.Gini, md, ms, ml, mf, t_seed + 99u64)
+        tree.extra_trees = et
+        tree.fit_indices(xt, y, nc, mut idx.items.slice_mut(0u64, n))
+        tree
+    }
+    let imp: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for t in 0u64..built.len() {
+        for j in 0u64..d { imp[j] = imp[j] + built[t].feature_importances[j] }
+    }
+    let inv = 1.0f64 / std.f64.max(built.len().to_f64(), 1.0f64)
+    scal_f64(inv, mut imp.items.slice_mut(0u64, d))
+    est.trees = built
+    est.feature_importances = imp
+}
+
+pub fn RandomForestClassifier.predict_proba(est: RandomForestClassifier, x: Matrix) -> Matrix needs { std.tasks.Tasks } {
+    let m = x.rows
+    let nc = est.n_classes
+    let out = Matrix.zeros(m, nc)
+    let nt = est.trees.len()
+    let inv_t = 1.0f64 / nt.to_f64()
+    for r in 0u64..m {
+        let row = x.row(r)
+        let off = r * nc
+        for t in 0u64..nt {
+            let p = est.trees[t].predict_proba_one(row)
+            for c in 0u64..nc { out.data[off + c] = out.data[off + c] + p[c] }
+        }
+        for c in 0u64..nc { out.data[off + c] = out.data[off + c] * inv_t }
+    }
+    out
+}
+
+pub fn RandomForestClassifier.predict(est: RandomForestClassifier, x: Matrix) -> Vec<u64> needs { std.tasks.Tasks } {
+    let proba = est.predict_proba(x)
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for r in 0u64..x.rows { out.push(argmax_f64(proba.row(r))) }
+    out
+}
+
+// ============================================================================
+// RandomForestRegressor & ExtraTreesRegressor (parallel across CPU cores!)
+// ============================================================================
+pub struct RandomForestRegressor {
+    pub n_estimators: u64,
+    pub max_depth: u64,
+    pub min_samples_split: u64,
+    pub min_samples_leaf: u64,
+    pub max_features: u64, // 0 = all (like sklearn RF regressor)
+    pub extra_trees: bool,
+    pub bootstrap: bool,
+    pub seed: u64,
+    pub n_features: u64,
+    pub trees: Vec<DecisionTreeRegressor>,
+    pub feature_importances: Vec<f64>,
+}
+
+pub fn RandomForestRegressor.new(n_estimators: u64, max_depth: u64, seed: u64) -> RandomForestRegressor {
+    RandomForestRegressor {
+        n_estimators, max_depth, min_samples_split: 2u64, min_samples_leaf: 1u64,
+        max_features: 0u64, extra_trees: false, bootstrap: true, seed,
+        n_features: 0u64, trees: Vec.new<DecisionTreeRegressor>(), feature_importances: Vec.new<f64>(),
+    }
+}
+
+pub fn RandomForestRegressor.fit(mut est: RandomForestRegressor, x: Matrix, y: [f64]) needs { std.tasks.Tasks } {
+    let n = x.rows
+    let d = x.cols
+    est.n_features = d
+    let mf = if est.max_features == 0u64 { d } else { est.max_features }
+    let xt = x.transpose()
+    let tree_ids: Vec<u64> = Vec.with_capacity<u64>(est.n_estimators)
+    for t in 0u64..est.n_estimators { tree_ids.push(t) }
+    let base_seed = est.seed
+    let md = est.max_depth
+    let ms = est.min_samples_split
+    let ml = est.min_samples_leaf
+    let et = est.extra_trees
+    let bs = est.bootstrap
+
+    let built = std.tasks.par_map_dynamic<u64, DecisionTreeRegressor>(tree_ids.view_of(), 2u64) { tid =>
+        let t_seed = base_seed + tid * 1_000_003u64 + 31u64
+        let rng = std.rand.seeded(t_seed)
+        let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+        if bs {
+            for _ in 0u64..n { idx.push(rng.below(n)) }
+        } else {
+            for i in 0u64..n { idx.push(i) }
+        }
+        let tree = DecisionTreeRegressor.new(md, ms, ml, mf, t_seed + 77u64)
+        tree.extra_trees = et
+        tree.fit_indices(xt, y, mut idx.items.slice_mut(0u64, n))
+        tree
+    }
+    let imp: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for t in 0u64..built.len() {
+        for j in 0u64..d { imp[j] = imp[j] + built[t].feature_importances[j] }
+    }
+    scal_f64(1.0f64 / std.f64.max(built.len().to_f64(), 1.0f64), mut imp.items.slice_mut(0u64, d))
+    est.trees = built
+    est.feature_importances = imp
+}
+
+pub fn RandomForestRegressor.predict(est: RandomForestRegressor, x: Matrix) -> Vec<f64> {
+    let m = x.rows
+    let nt = est.trees.len()
+    let inv = 1.0f64 / nt.to_f64()
+    let out: Vec<f64> = Vec.with_capacity<f64>(m)
+    for r in 0u64..m {
+        let row = x.row(r)
+        let s: f64 = 0.0f64
+        for t in 0u64..nt { s = s + est.trees[t].predict_one(row) }
+        out.push(s * inv)
+    }
+    out
+}
+
+// ============================================================================
+// HistGradientBoosting (LightGBM / sklearn HistGBT algorithm!)
+// - 255-bin quantile discretization to compact u8 matrix (4x-8x less RAM!)
+// - Exact 2nd-order Newton leaf weights: -sum_g / (sum_h + l2_reg)
+// - Histogram subtraction trick for sibling node (2x faster!)
+// - Parallelized across all CPU cores for histogram accumulation!
+// ============================================================================
+@derive(Copy)
+pub struct HistNode {
+    pub feature: u64,
+    pub bin_thresh: u8,
+    pub left: i64,
+    pub right: i64,
+    pub value: f64,
+}
+
+@derive(Copy)
+struct HistBin {
+    g: f64,
+    h: f64,
+}
+
+pub struct HistBinner {
+    pub n_bins: u64,
+    pub n_features: u64,
+    pub thresholds: Vec<Vec<f64>>, // n_bins - 1 split points per feature
+}
+
+pub fn HistBinner.fit(x: Matrix, n_bins: u64) -> HistBinner {
+    let n = x.rows
+    let d = x.cols
+    let b_use = std.num.clamp(n_bins, 2u64, 255u64)
+    let all_t: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    let sub_n = std.num.min(n, 4096u64)
+    let col: Vec<f64> = Vec.filled<f64>(sub_n, 0.0f64)
+    let stride = if sub_n < n { n / sub_n } else { 1u64 }
+    for f in 0u64..d {
+        for i in 0u64..sub_n {
+            col[i] = x.data[(i * stride) * d + f]
+        }
+        sort_f64(mut col.items.slice_mut(0u64, sub_n))
+        let thr: Vec<f64> = Vec.with_capacity<f64>(b_use - 1u64)
+        for b in 1u64..b_use {
+            let q = b.to_f64() / b_use.to_f64()
+            thr.push(quantile_sorted(col.view_of(), q))
+        }
+        all_t.push(thr)
+    }
+    HistBinner { n_bins: b_use, n_features: d, thresholds: all_t }
+}
+
+priv fn find_bin(thr: [f64], v: f64) -> u8 {
+    let lo: u64 = 0u64
+    let hi = thr.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if v <= thr[mid] { hi = mid } else { lo = mid + 1u64 }
+    }
+    lo.to_u8()
+}
+
+// Returns column-major binned matrix: [d * n] bytes for blazing cache-local histogram builds!
+pub fn HistBinner.transform_colmajor(est: HistBinner, x: Matrix) -> Vec<u8> {
+    let n = x.rows
+    let d = x.cols
+    let out: Vec<u8> = Vec.filled<u8>(d * n, 0u8)
+    for f in 0u64..d {
+        let thr = est.thresholds[f].view_of()
+        let base = f * n
+        for r in 0u64..n {
+            out[base + r] = find_bin(thr, x.data[r * d + f])
+        }
+    }
+    out
+}
+
+pub fn HistBinner.bin_one(est: HistBinner, f: u64, v: f64) -> u8 {
+    find_bin(est.thresholds[f].view_of(), v)
+}
+
+priv fn hist_best_split(
+    h_g: [f64], h_h: [f64], n_features: u64, n_bins: u64,
+    sum_g: f64, sum_h: f64, l2_reg: f64, min_child_h: f64,
+) -> (bool, u64, u8, f64) {
+    let parent_score = (sum_g * sum_g) / (sum_h + l2_reg)
+    let best_gain: f64 = 0.0f64
+    let best_f: u64 = 0u64
+    let best_b: u8 = 0u8
+    let found = false
+    for f in 0u64..n_features {
+        let base = f * n_bins
+        let gl: f64 = 0.0f64
+        let hl: f64 = 0.0f64
+        for b in 0u64..(n_bins - 1u64) {
+            gl = gl + h_g[base + b]
+            hl = hl + h_h[base + b]
+            let hr = sum_h - hl
+            if hl < min_child_h || hr < min_child_h { continue }
+            let gr = sum_g - gl
+            let gain = (gl * gl) / (hl + l2_reg) + (gr * gr) / (hr + l2_reg) - parent_score
+            if gain > best_gain {
+                best_gain = gain
+                best_f = f
+                best_b = b.to_u8()
+                found = true
+            }
+        }
+    }
+    (found, best_f, best_b, best_gain)
+}
+
+// Build histogram for a node's sample indices (feature-parallel via std.tasks when large!)
+priv fn build_hist(
+    xb: [u8], n: u64, d: u64, n_bins: u64,
+    g: [f64], h: [f64], indices: [u64],
+    mut h_g: [f64], mut h_h: [f64],
+) needs { std.tasks.Tasks } {
+    zero_f64(mut h_g)
+    zero_f64(mut h_h)
+    let m = indices.len()
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 || m * d < 20_000u64 || d < 4u64 {
+        for f in 0u64..d {
+            let f_off = f * n
+            let h_off = f * n_bins
+            for i in 0u64..m {
+                let r = indices[i]
+                let bin = xb[f_off + r].to_u64()
+                h_g[h_off + bin] = h_g[h_off + bin] + g[r]
+                h_h[h_off + bin] = h_h[h_off + bin] + h[r]
+            }
+        }
+        return
+    }
+    // Parallelize across features! Zero contention, zero atomics, zero extra alloc!
+    let feats_per = (d + w - 1u64) / w
+    let chunk_sz = feats_per * n_bins
+    std.tasks.par_for_chunks_mut(mut h_g, chunk_sz) { idx, mut g_chunk =>
+        let f0 = idx * feats_per
+        let f_cnt = g_chunk.len() / n_bins
+        for ff in 0u64..f_cnt {
+            let f = f0 + ff
+            let f_off = f * n
+            let l_off = ff * n_bins
+            for i in 0u64..m {
+                let r = indices[i]
+                let bin = xb[f_off + r].to_u64()
+                g_chunk[l_off + bin] = g_chunk[l_off + bin] + g[r]
+            }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut h_h, chunk_sz) { idx, mut h_chunk =>
+        let f0 = idx * feats_per
+        let f_cnt = h_chunk.len() / n_bins
+        for ff in 0u64..f_cnt {
+            let f = f0 + ff
+            let f_off = f * n
+            let l_off = ff * n_bins
+            for i in 0u64..m {
+                let r = indices[i]
+                let bin = xb[f_off + r].to_u64()
+                h_chunk[l_off + bin] = h_chunk[l_off + bin] + h[r]
+            }
+        }
+    }
+}
+
+// Build one LightGBM-style Newton histogram tree with sibling histogram subtraction!
+priv fn fit_hist_tree(
+    xb: [u8], n: u64, d: u64, n_bins: u64,
+    g: [f64], h: [f64],
+    max_depth: u64, max_leaves: u64, l2_reg: f64, min_samples_leaf: u64, min_gain: f64,
+    mut sample_idx: [u64],
+    mut h_g_pool: [f64], mut h_h_pool: [f64],
+) -> Vec<HistNode> needs { std.tasks.Tasks } {
+    let nodes: Vec<HistNode> = Vec.with_capacity<HistNode>(max_leaves * 2u64)
+    let hist_sz = d * n_bins
+    let sum_g: f64 = 0.0f64
+    let sum_h: f64 = 0.0f64
+    for i in 0u64..n { sum_g = sum_g + g[i]; sum_h = sum_h + h[i] }
+    let leaf_v = -sum_g / (sum_h + l2_reg)
+    nodes.push(HistNode { feature: 0u64, bin_thresh: 0u8, left: -1i64, right: -1i64, value: leaf_v })
+
+    // Queue of active nodes: (node_id, start, end, depth, sum_g, sum_h, hist_slot)
+    let q_node: Vec<u64> = [0u64]
+    let q_lo: Vec<u64> = [0u64]
+    let q_hi: Vec<u64> = [n]
+    let q_depth: Vec<u64> = [0u64]
+    let q_sg: Vec<f64> = [sum_g]
+    let q_sh: Vec<f64> = [sum_h]
+    let q_slot: Vec<u64> = [0u64]
+    let n_leaves: u64 = 1u64
+    let head: u64 = 0u64
+    let next_slot: u64 = 1u64
+    let max_slots = h_g_pool.len() / hist_sz
+
+    build_hist(
+        xb, n, d, n_bins, g, h, sample_idx[0u64..n],
+        mut h_g_pool[0u64..hist_sz], mut h_h_pool[0u64..hist_sz],
+    )
+
+    while head < q_node.len() && n_leaves < max_leaves {
+        let nid = q_node[head]
+        let lo = q_lo[head]
+        let hi = q_hi[head]
+        let depth = q_depth[head]
+        let sg = q_sg[head]
+        let sh = q_sh[head]
+        let slot = q_slot[head]
+        head = head + 1u64
+
+        let m = hi - lo
+        if depth >= max_depth || m < min_samples_leaf * 2u64 { continue }
+
+        let p_off = slot * hist_sz
+        let (found, bf, bb, gain) = hist_best_split(
+            h_g_pool[p_off..(p_off + hist_sz)], h_h_pool[p_off..(p_off + hist_sz)],
+            d, n_bins, sg, sh, l2_reg, 1e-6f64,
+        )
+        if !found || gain <= min_gain { continue }
+
+        // Partition sample_idx[lo..hi] in place
+        let f_off = bf * n
+        let mid = lo
+        for i in lo..hi {
+            if xb[f_off + sample_idx[i]] <= bb {
+                let t = sample_idx[mid]
+                sample_idx[mid] = sample_idx[i]
+                sample_idx[i] = t
+                mid = mid + 1u64
+            }
+        }
+        let nl = mid - lo
+        let nr = hi - mid
+        if nl < min_samples_leaf || nr < min_samples_leaf { continue }
+
+        let l_sg: f64 = 0.0f64
+        let l_sh: f64 = 0.0f64
+        for i in lo..mid {
+            let r = sample_idx[i]
+            l_sg = l_sg + g[r]
+            l_sh = l_sh + h[r]
+        }
+        let r_sg = sg - l_sg
+        let r_sh = sh - l_sh
+
+        let l_id = nodes.len()
+        nodes.push(HistNode { feature: 0u64, bin_thresh: 0u8, left: -1i64, right: -1i64, value: -l_sg / (l_sh + l2_reg) })
+        let r_id = nodes.len()
+        nodes.push(HistNode { feature: 0u64, bin_thresh: 0u8, left: -1i64, right: -1i64, value: -r_sg / (r_sh + l2_reg) })
+        nodes[nid] = HistNode { feature: bf, bin_thresh: bb, left: l_id.to_i64(), right: r_id.to_i64(), value: nodes[nid].value }
+        n_leaves = n_leaves + 1u64
+
+        if next_slot < max_slots && depth + 1u64 < max_depth && n_leaves < max_leaves {
+            let small_slot = next_slot
+            next_slot = next_slot + 1u64
+            let s_off = small_slot * hist_sz
+            if nl <= nr {
+                // Build small (left), subtract from parent in-place to get right!
+                build_hist(
+                    xb, n, d, n_bins, g, h, sample_idx[lo..mid],
+                    mut h_g_pool[s_off..(s_off + hist_sz)], mut h_h_pool[s_off..(s_off + hist_sz)],
+                )
+                for k in 0u64..hist_sz {
+                    h_g_pool[p_off + k] = h_g_pool[p_off + k] - h_g_pool[s_off + k]
+                    h_h_pool[p_off + k] = h_h_pool[p_off + k] - h_h_pool[s_off + k]
+                }
+                q_node.push(l_id); q_lo.push(lo); q_hi.push(mid); q_depth.push(depth + 1u64); q_sg.push(l_sg); q_sh.push(l_sh); q_slot.push(small_slot)
+                q_node.push(r_id); q_lo.push(mid); q_hi.push(hi); q_depth.push(depth + 1u64); q_sg.push(r_sg); q_sh.push(r_sh); q_slot.push(slot)
+            } else {
+                // Build small (right), subtract from parent in-place to get left!
+                build_hist(
+                    xb, n, d, n_bins, g, h, sample_idx[mid..hi],
+                    mut h_g_pool[s_off..(s_off + hist_sz)], mut h_h_pool[s_off..(s_off + hist_sz)],
+                )
+                for k in 0u64..hist_sz {
+                    h_g_pool[p_off + k] = h_g_pool[p_off + k] - h_g_pool[s_off + k]
+                    h_h_pool[p_off + k] = h_h_pool[p_off + k] - h_h_pool[s_off + k]
+                }
+                q_node.push(r_id); q_lo.push(mid); q_hi.push(hi); q_depth.push(depth + 1u64); q_sg.push(r_sg); q_sh.push(r_sh); q_slot.push(small_slot)
+                q_node.push(l_id); q_lo.push(lo); q_hi.push(mid); q_depth.push(depth + 1u64); q_sg.push(l_sg); q_sh.push(l_sh); q_slot.push(slot)
+            }
+        }
+    }
+    nodes
+}
+
+priv fn hist_tree_eval(tree: [HistNode], xb: [u8], n: u64, row: u64) -> f64 {
+    let nid: u64 = 0u64
+    while tree[nid].left >= 0i64 {
+        let node = tree[nid]
+        let b = xb[node.feature * n + row]
+        nid = if b <= node.bin_thresh { node.left.to_u64() } else { node.right.to_u64() }
+    }
+    tree[nid].value
+}
+
+pub struct HistGradientBoostingRegressor {
+    pub max_iter: u64,
+    pub learning_rate: f64,
+    pub max_depth: u64,
+    pub max_leaf_nodes: u64,
+    pub max_bins: u64,
+    pub l2_reg: f64,
+    pub min_samples_leaf: u64,
+    pub binner: HistBinner,
+    pub base_score: f64,
+    pub trees: Vec<Vec<HistNode>>,
+}
+
+pub fn HistGradientBoostingRegressor.new(
+    max_iter: u64, learning_rate: f64, max_depth: u64, max_leaf_nodes: u64,
+) -> HistGradientBoostingRegressor {
+    HistGradientBoostingRegressor {
+        max_iter, learning_rate, max_depth, max_leaf_nodes,
+        max_bins: 255u64, l2_reg: 1.0f64, min_samples_leaf: 20u64,
+        binner: HistBinner { n_bins: 255u64, n_features: 0u64, thresholds: Vec.new<Vec<f64>>() },
+        base_score: 0.0f64, trees: Vec.new<Vec<HistNode>>(),
+    }
+}
+
+pub fn HistGradientBoostingRegressor.fit(
+    mut est: HistGradientBoostingRegressor, x: Matrix, y: [f64],
+) needs { std.tasks.Tasks } {
+    let n = x.rows
+    let d = x.cols
+    let binner = HistBinner.fit(x, est.max_bins)
+    let nb = binner.n_bins
+    let xb = binner.transform_colmajor(x)
+    let base = mean_f64(y)
+    let raw: Vec<f64> = Vec.filled<f64>(n, base)
+    let g: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let h: Vec<f64> = Vec.filled<f64>(n, 1.0f64)
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    let pool_slots = est.max_leaf_nodes * 2u64 + 4u64
+    let hist_sz = d * nb
+    let hg_pool: Vec<f64> = Vec.filled<f64>(pool_slots * hist_sz, 0.0f64)
+    let hh_pool: Vec<f64> = Vec.filled<f64>(pool_slots * hist_sz, 0.0f64)
+    let trees: Vec<Vec<HistNode>> = Vec.with_capacity<Vec<HistNode>>(est.max_iter)
+
+    for _ in 0u64..est.max_iter {
+        for i in 0u64..n {
+            g[i] = raw[i] - y[i]
+            idx[i] = i
+        }
+        let tree = fit_hist_tree(
+            xb.view_of(), n, d, nb, g.view_of(), h.view_of(),
+            est.max_depth, est.max_leaf_nodes, est.l2_reg, est.min_samples_leaf, 1e-7f64,
+            mut idx.items.slice_mut(0u64, n),
+            mut hg_pool.items.slice_mut(0u64, pool_slots * hist_sz),
+            mut hh_pool.items.slice_mut(0u64, pool_slots * hist_sz),
+        )
+        let tv = tree.view_of()
+        let lr = est.learning_rate
+        for i in 0u64..n {
+            raw[i] = raw[i] + lr * hist_tree_eval(tv, xb.view_of(), n, i)
+        }
+        trees.push(tree)
+    }
+    est.binner = binner
+    est.base_score = base
+    est.trees = trees
+}
+
+pub fn HistGradientBoostingRegressor.predict(est: HistGradientBoostingRegressor, x: Matrix) -> Vec<f64> {
+    let m = x.rows
+    let xb = est.binner.transform_colmajor(x)
+    let out: Vec<f64> = Vec.filled<f64>(m, est.base_score)
+    let lr = est.learning_rate
+    for t in 0u64..est.trees.len() {
+        let tv = est.trees[t].view_of()
+        for r in 0u64..m {
+            out[r] = out[r] + lr * hist_tree_eval(tv, xb.view_of(), m, r)
+        }
+    }
+    out
+}
+
+pub struct HistGradientBoostingClassifier {
+    pub max_iter: u64,
+    pub learning_rate: f64,
+    pub max_depth: u64,
+    pub max_leaf_nodes: u64,
+    pub max_bins: u64,
+    pub l2_reg: f64,
+    pub min_samples_leaf: u64,
+    pub n_classes: u64,
+    pub binner: HistBinner,
+    pub base_scores: Vec<f64>,
+    pub trees: Vec<Vec<HistNode>>, // flat: [iter * n_trees_per_iter + cls]
+}
+
+pub fn HistGradientBoostingClassifier.new(
+    max_iter: u64, learning_rate: f64, max_depth: u64, max_leaf_nodes: u64,
+) -> HistGradientBoostingClassifier {
+    HistGradientBoostingClassifier {
+        max_iter, learning_rate, max_depth, max_leaf_nodes,
+        max_bins: 255u64, l2_reg: 1.0f64, min_samples_leaf: 20u64,
+        n_classes: 0u64,
+        binner: HistBinner { n_bins: 255u64, n_features: 0u64, thresholds: Vec.new<Vec<f64>>() },
+        base_scores: Vec.new<f64>(), trees: Vec.new<Vec<HistNode>>(),
+    }
+}
+
+pub fn HistGradientBoostingClassifier.fit(
+    mut est: HistGradientBoostingClassifier, x: Matrix, y: [u64],
+) needs { std.tasks.Tasks } {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let binner = HistBinner.fit(x, est.max_bins)
+    let nb = binner.n_bins
+    let xb = binner.transform_colmajor(x)
+    let pool_slots = est.max_leaf_nodes * 2u64 + 4u64
+    let hist_sz = d * nb
+    let hg_pool: Vec<f64> = Vec.filled<f64>(pool_slots * hist_sz, 0.0f64)
+    let hh_pool: Vec<f64> = Vec.filled<f64>(pool_slots * hist_sz, 0.0f64)
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    let g: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let h: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let trees: Vec<Vec<HistNode>> = Vec.new<Vec<HistNode>>()
+    let lr = est.learning_rate
+
+    if nc == 2u64 {
+        let pos: f64 = 0.0f64
+        for i in 0u64..n { if y[i] == 1u64 { pos = pos + 1.0f64 } }
+        let p0 = std.f64.clamp(pos / n.to_f64(), 1e-6f64, 1.0f64 - 1e-6f64)
+        let b0 = std.f64.ln(p0 / (1.0f64 - p0))
+        let raw: Vec<f64> = Vec.filled<f64>(n, b0)
+        for _ in 0u64..est.max_iter {
+            for i in 0u64..n {
+                let p = sigmoid(raw[i])
+                let yi = if y[i] == 1u64 { 1.0f64 } else { 0.0f64 }
+                g[i] = p - yi
+                h[i] = std.f64.max(p * (1.0f64 - p), 1e-6f64)
+                idx[i] = i
+            }
+            let tree = fit_hist_tree(
+                xb.view_of(), n, d, nb, g.view_of(), h.view_of(),
+                est.max_depth, est.max_leaf_nodes, est.l2_reg, est.min_samples_leaf, 1e-7f64,
+                mut idx.items.slice_mut(0u64, n),
+                mut hg_pool.items.slice_mut(0u64, pool_slots * hist_sz),
+                mut hh_pool.items.slice_mut(0u64, pool_slots * hist_sz),
+            )
+            let tv = tree.view_of()
+            for i in 0u64..n { raw[i] = raw[i] + lr * hist_tree_eval(tv, xb.view_of(), n, i) }
+            trees.push(tree)
+        }
+        est.base_scores = [b0]
+    } else {
+        let base_s: Vec<f64> = Vec.filled<f64>(nc, 0.0f64)
+        let raw = Matrix.zeros(n, nc)
+        let probs = Matrix.zeros(n, nc)
+        for _ in 0u64..est.max_iter {
+            for i in 0u64..n {
+                let off = i * nc
+                for c in 0u64..nc { probs.data[off + c] = raw.data[off + c] }
+                softmax_inplace(mut probs.data.items.slice_mut(off, off + nc))
+            }
+            for c in 0u64..nc {
+                for i in 0u64..n {
+                    let p = probs.data[i * nc + c]
+                    let yi = if y[i] == c { 1.0f64 } else { 0.0f64 }
+                    g[i] = p - yi
+                    h[i] = std.f64.max(2.0f64 * p * (1.0f64 - p), 1e-6f64)
+                    idx[i] = i
+                }
+                let tree = fit_hist_tree(
+                    xb.view_of(), n, d, nb, g.view_of(), h.view_of(),
+                    est.max_depth, est.max_leaf_nodes, est.l2_reg, est.min_samples_leaf, 1e-7f64,
+                    mut idx.items.slice_mut(0u64, n),
+                    mut hg_pool.items.slice_mut(0u64, pool_slots * hist_sz),
+                    mut hh_pool.items.slice_mut(0u64, pool_slots * hist_sz),
+                )
+                let tv = tree.view_of()
+                for i in 0u64..n {
+                    raw.data[i * nc + c] = raw.data[i * nc + c] + lr * hist_tree_eval(tv, xb.view_of(), n, i)
+                }
+                trees.push(tree)
+            }
+        }
+        est.base_scores = base_s
+    }
+    est.binner = binner
+    est.trees = trees
+}
+
+pub fn HistGradientBoostingClassifier.predict_proba(est: HistGradientBoostingClassifier, x: Matrix) -> Matrix {
+    let m = x.rows
+    let nc = est.n_classes
+    let xb = est.binner.transform_colmajor(x)
+    let out = Matrix.zeros(m, nc)
+    let lr = est.learning_rate
+    if nc == 2u64 {
+        let raw: Vec<f64> = Vec.filled<f64>(m, est.base_scores[0u64])
+        for t in 0u64..est.trees.len() {
+            let tv = est.trees[t].view_of()
+            for r in 0u64..m { raw[r] = raw[r] + lr * hist_tree_eval(tv, xb.view_of(), m, r) }
+        }
+        for r in 0u64..m {
+            let p = sigmoid(raw[r])
+            out.data[r * 2u64] = 1.0f64 - p
+            out.data[r * 2u64 + 1u64] = p
+        }
+    } else {
+        for it in 0u64..est.max_iter {
+            for c in 0u64..nc {
+                let tv = est.trees[it * nc + c].view_of()
+                for r in 0u64..m {
+                    out.data[r * nc + c] = out.data[r * nc + c] + lr * hist_tree_eval(tv, xb.view_of(), m, r)
+                }
+            }
+        }
+        for r in 0u64..m {
+            softmax_inplace(mut out.data.items.slice_mut(r * nc, r * nc + nc))
+        }
+    }
+    out
+}
+
+pub fn HistGradientBoostingClassifier.predict(est: HistGradientBoostingClassifier, x: Matrix) -> Vec<u64> {
+    let proba = est.predict_proba(x)
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for r in 0u64..x.rows { out.push(argmax_f64(proba.row(r))) }
+    out
+}
+
+// ============================================================================
+// Classic GradientBoostingRegressor & GradientBoostingClassifier
+// ============================================================================
+pub struct GradientBoostingRegressor {
+    pub n_estimators: u64,
+    pub learning_rate: f64,
+    pub max_depth: u64,
+    pub base_score: f64,
+    pub trees: Vec<DecisionTreeRegressor>,
+}
+
+pub fn GradientBoostingRegressor.new(n_estimators: u64, learning_rate: f64, max_depth: u64) -> GradientBoostingRegressor {
+    GradientBoostingRegressor { n_estimators, learning_rate, max_depth, base_score: 0.0f64, trees: Vec.new<DecisionTreeRegressor>() }
+}
+
+pub fn GradientBoostingRegressor.fit(mut est: GradientBoostingRegressor, x: Matrix, y: [f64]) {
+    let n = x.rows
+    let xt = x.transpose()
+    let base = mean_f64(y)
+    let pred: Vec<f64> = Vec.filled<f64>(n, base)
+    let res: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    let trees: Vec<DecisionTreeRegressor> = Vec.with_capacity<DecisionTreeRegressor>(est.n_estimators)
+    for t in 0u64..est.n_estimators {
+        for i in 0u64..n { res[i] = y[i] - pred[i]; idx[i] = i }
+        let tree = DecisionTreeRegressor.new(est.max_depth, 2u64, 1u64, 0u64, 42u64 + t)
+        tree.fit_indices(xt, res.view_of(), mut idx.items.slice_mut(0u64, n))
+        for i in 0u64..n { pred[i] = pred[i] + est.learning_rate * tree.predict_one(x.row(i)) }
+        trees.push(tree)
+    }
+    est.base_score = base
+    est.trees = trees
+}
+
+pub fn GradientBoostingRegressor.predict(est: GradientBoostingRegressor, x: Matrix) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled<f64>(x.rows, est.base_score)
+    for t in 0u64..est.trees.len() {
+        for r in 0u64..x.rows {
+            out[r] = out[r] + est.learning_rate * est.trees[t].predict_one(x.row(r))
+        }
+    }
+    out
+}
+
+// ============================================================================
+// AdaBoostClassifier (SAMME multi-class boosting with decision stumps)
+// ============================================================================
+pub struct AdaBoostClassifier {
+    pub n_estimators: u64,
+    pub learning_rate: f64,
+    pub n_classes: u64,
+    pub trees: Vec<DecisionTreeClassifier>,
+    pub alphas: Vec<f64>,
+}
+
+pub fn AdaBoostClassifier.new(n_estimators: u64, learning_rate: f64) -> AdaBoostClassifier {
+    AdaBoostClassifier {
+        n_estimators, learning_rate, n_classes: 0u64,
+        trees: Vec.new<DecisionTreeClassifier>(), alphas: Vec.new<f64>(),
+    }
+}
+
+pub fn AdaBoostClassifier.fit(mut est: AdaBoostClassifier, x: Matrix, y: [u64], seed: u64) {
+    let n = x.rows
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let xt = x.transpose()
+    let weights: Vec<f64> = Vec.filled<f64>(n, 1.0f64 / n.to_f64())
+    let rng = std.rand.seeded(seed)
+    let trees: Vec<DecisionTreeClassifier> = Vec.new<DecisionTreeClassifier>()
+    let alphas: Vec<f64> = Vec.new<f64>()
+
+    for t in 0u64..est.n_estimators {
+        // Weighted resampling (CDF)
+        let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+        let cdf: Vec<f64> = Vec.with_capacity<f64>(n)
+        let acc: f64 = 0.0f64
+        for i in 0u64..n { acc = acc + weights[i]; cdf.push(acc) }
+        for _ in 0u64..n {
+            let u = rng.unit() * acc
+            let lo: u64 = 0u64
+            let hi = n - 1u64
+            while lo < hi {
+                let mid = (lo + hi) / 2u64
+                if cdf[mid] < u { lo = mid + 1u64 } else { hi = mid }
+            }
+            idx.push(lo)
+        }
+        let stump = DecisionTreeClassifier.new(.Gini, 1u64, 2u64, 1u64, 0u64, seed + t * 13u64)
+        stump.fit_indices(xt, y, nc, mut idx.items.slice_mut(0u64, n))
+        let err: f64 = 0.0f64
+        let preds = stump.predict(x)
+        for i in 0u64..n { if preds[i] != y[i] { err = err + weights[i] } }
+        let e = std.f64.clamp(err, 1e-10f64, 1.0f64 - 1e-10f64)
+        if e >= 1.0f64 - 1.0f64 / nc.to_f64() { break }
+        let alpha = est.learning_rate * (std.f64.ln((1.0f64 - e) / e) + std.f64.ln((nc - 1u64).to_f64()))
+        let w_sum: f64 = 0.0f64
+        for i in 0u64..n {
+            if preds[i] != y[i] { weights[i] = weights[i] * std.f64.exp(alpha) }
+            w_sum = w_sum + weights[i]
+        }
+        scal_f64(1.0f64 / w_sum, mut weights.items.slice_mut(0u64, n))
+        trees.push(stump)
+        alphas.push(alpha)
+    }
+    est.trees = trees
+    est.alphas = alphas
+}
+
+pub fn AdaBoostClassifier.predict(est: AdaBoostClassifier, x: Matrix) -> Vec<u64> {
+    let m = x.rows
+    let nc = est.n_classes
+    let scores = Matrix.zeros(m, nc)
+    for t in 0u64..est.trees.len() {
+        let preds = est.trees[t].predict(x)
+        let a = est.alphas[t]
+        for r in 0u64..m {
+            scores.data[r * nc + preds[r]] = scores.data[r * nc + preds[r]] + a
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(m)
+    for r in 0u64..m { out.push(argmax_f64(scores.row(r))) }
+    out
+}
+
+// ============================================================================
+// IsolationForest (parallel ensemble of random isolation trees for anomalies!)
+// ============================================================================
+@derive(Copy)
+struct IsoNode {
+    feature: u64,
+    thresh: f64,
+    left: i64,
+    right: i64,
+    size: u64,
+}
+
+priv fn c_factor(n: u64) -> f64 {
+    if n <= 1u64 { return 0.0f64 }
+    let nf = n.to_f64()
+    2.0f64 * (std.f64.ln(nf - 1.0f64) + 0.5772156649f64) - (2.0f64 * (nf - 1.0f64) / nf)
+}
+
+priv fn build_iso_node(
+    xt: Matrix, mut idx: [u64], depth: u64, max_depth: u64, mut nodes: Vec<IsoNode>, mut rng: std.rand.Rng,
+) -> i64 {
+    let n = idx.len()
+    let nid = nodes.len().to_i64()
+    if depth >= max_depth || n <= 1u64 {
+        nodes.push(IsoNode { feature: 0u64, thresh: 0.0f64, left: -1i64, right: -1i64, size: n })
+        return nid
+    }
+    let d = xt.rows
+    let f = rng.below(d)
+    let col = xt.row(f)
+    let mn = col[idx[0u64]]
+    let mx = mn
+    for i in 1u64..n {
+        let v = col[idx[i]]
+        if v < mn { mn = v }
+        if v > mx { mx = v }
+    }
+    if mx - mn < 1e-12f64 {
+        nodes.push(IsoNode { feature: 0u64, thresh: 0.0f64, left: -1i64, right: -1i64, size: n })
+        return nid
+    }
+    let thr = rng.range_f64(mn, mx)
+    let mid: u64 = 0u64
+    for i in 0u64..n {
+        if col[idx[i]] < thr {
+            let t = idx[mid]; idx[mid] = idx[i]; idx[i] = t
+            mid = mid + 1u64
+        }
+    }
+    nodes.push(IsoNode { feature: f, thresh: thr, left: -1i64, right: -1i64, size: n })
+    let l = build_iso_node(xt, mut idx[0u64..mid], depth + 1u64, max_depth, mut nodes, mut rng)
+    let r = build_iso_node(xt, mut idx[mid..n], depth + 1u64, max_depth, mut nodes, mut rng)
+    nodes[nid.to_u64()] = IsoNode { feature: f, thresh: thr, left: l, right: r, size: n }
+    nid
+}
+
+pub struct IsolationForest {
+    pub n_estimators: u64,
+    pub max_samples: u64,
+    pub seed: u64,
+    priv trees: Vec<Vec<IsoNode>>,
+    priv c_norm: f64,
+}
+
+pub fn IsolationForest.new(n_estimators: u64, max_samples: u64, seed: u64) -> IsolationForest {
+    IsolationForest { n_estimators, max_samples, seed, trees: Vec.new<Vec<IsoNode>>(), c_norm: 1.0f64 }
+}
+
+pub fn IsolationForest.fit(mut est: IsolationForest, x: Matrix) needs { std.tasks.Tasks } {
+    let n = x.rows
+    let sub = std.num.min(est.max_samples, n)
+    let max_d = std.num.max(1u64, std.f64.ceil(std.f64.log2(sub.to_f64())).to_u64())
+    let xt = x.transpose()
+    let tids: Vec<u64> = Vec.with_capacity<u64>(est.n_estimators)
+    for t in 0u64..est.n_estimators { tids.push(t) }
+    let base = est.seed
+    let built = std.tasks.par_map<u64, Vec<IsoNode>>(tids.view_of()) { tid =>
+        let rng = std.rand.seeded(base + tid * 7919u64 + 5u64)
+        let idx: Vec<u64> = Vec.with_capacity<u64>(sub)
+        for _ in 0u64..sub { idx.push(rng.below(n)) }
+        let nodes: Vec<IsoNode> = Vec.with_capacity<IsoNode>(sub * 2u64)
+        let _ = build_iso_node(xt, mut idx.items.slice_mut(0u64, sub), 0u64, max_d, mut nodes, mut rng)
+        nodes
+    }
+    est.c_norm = std.f64.max(c_factor(sub), 1e-6f64)
+    est.trees = built
+}
+
+pub fn IsolationForest.anomaly_scores(est: IsolationForest, x: Matrix) -> Vec<f64> {
+    let m = x.rows
+    let nt = est.trees.len()
+    let out: Vec<f64> = Vec.with_capacity<f64>(m)
+    for r in 0u64..m {
+        let row = x.row(r)
+        let total_len: f64 = 0.0f64
+        for t in 0u64..nt {
+            let tv = est.trees[t].view_of()
+            let nid: u64 = 0u64
+            let depth: f64 = 0.0f64
+            while tv[nid].left >= 0i64 {
+                let node = tv[nid]
+                nid = if row[node.feature] < node.thresh { node.left.to_u64() } else { node.right.to_u64() }
+                depth = depth + 1.0f64
+            }
+            total_len = total_len + depth + c_factor(tv[nid].size)
+        }
+        let avg_len = total_len / nt.to_f64()
+        out.push(std.f64.pow(2.0f64, -avg_len / est.c_norm))
+    }
+    out
+}
+
+// ============================================================================
+// VotingClassifier (soft vote blending over multiple fitted probability matrices)
+// ============================================================================
+pub fn soft_vote_predict(probas: [Matrix]) -> Vec<u64> {
+    let m = probas[0u64].rows
+    let nc = probas[0u64].cols
+    let out: Vec<u64> = Vec.with_capacity<u64>(m)
+    let acc: Vec<f64> = Vec.filled<f64>(nc, 0.0f64)
+    for r in 0u64..m {
+        zero_f64(mut acc.items.slice_mut(0u64, nc))
+        for p_idx in 0u64..probas.len() {
+            let row = probas[p_idx].row(r)
+            for c in 0u64..nc { acc[c] = acc[c] + row[c] }
+        }
+        out.push(argmax_f64(acc.view_of()))
+    }
+    out
+}

@@ -1,0 +1,1105 @@
+namespace sklearn
+
+// Helper: center X and y columns for intercept handling
+priv fn center_xy(x: Matrix, y: [f64]) -> (Matrix, Vec<f64>, Vec<f64>, f64) {
+    let n = x.rows
+    let d = x.cols
+    let nf = n.to_f64()
+    let x_mean: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for r in 0u64..n {
+        let off = r * d
+        for c in 0u64..d { x_mean[c] = x_mean[c] + x.data[off + c] }
+    }
+    for c in 0u64..d { x_mean[c] = x_mean[c] / nf }
+    let xc = Matrix.zeros(n, d)
+    for r in 0u64..n {
+        let off = r * d
+        for c in 0u64..d { xc.data[off + c] = x.data[off + c] - x_mean[c] }
+    }
+    let y_mean = mean_f64(y)
+    let yc: Vec<f64> = Vec.with_capacity<f64>(n)
+    for r in 0u64..n { yc.push(y[r] - y_mean) }
+    (xc, yc, x_mean, y_mean)
+}
+
+priv fn center_x_only(x: Matrix) -> (Matrix, Vec<f64>) {
+    let n = x.rows
+    let d = x.cols
+    let nf = n.to_f64()
+    let x_mean: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for r in 0u64..n {
+        let off = r * d
+        for c in 0u64..d { x_mean[c] = x_mean[c] + x.data[off + c] }
+    }
+    for c in 0u64..d { x_mean[c] = x_mean[c] / nf }
+    let xc = Matrix.zeros(n, d)
+    for r in 0u64..n {
+        let off = r * d
+        for c in 0u64..d { xc.data[off + c] = x.data[off + c] - x_mean[c] }
+    }
+    (xc, x_mean)
+}
+
+// ============================================================================
+// LinearRegression (OLS via Cholesky on Gram or dual when d > n)
+// ============================================================================
+pub struct LinearRegression {
+    pub coef: Vec<f64>,
+    pub intercept: f64,
+    pub fit_intercept: bool,
+}
+
+pub fn LinearRegression.new(fit_intercept: bool) -> LinearRegression {
+    LinearRegression { coef: Vec.new<f64>(), intercept: 0.0f64, fit_intercept }
+}
+
+pub fn LinearRegression.fit(mut est: LinearRegression, x: Matrix, y: [f64]) needs { std.tasks.Tasks } fails { SklearnError } {
+    let ridge = Ridge.new(1e-10f64, est.fit_intercept)
+    ridge.fit(x, y)?
+    est.coef = ridge.coef
+    est.intercept = ridge.intercept
+}
+
+pub fn LinearRegression.predict(est: LinearRegression, x: Matrix) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(x.rows)
+    for r in 0u64..x.rows {
+        out.push(dot_f64(x.row(r), est.coef.view_of()) + est.intercept)
+    }
+    out
+}
+
+// ============================================================================
+// Ridge Regression (primal when n >= d, Woodbury dual when d > n; parallel Gram!)
+// ============================================================================
+pub struct Ridge {
+    pub alpha: f64,
+    pub fit_intercept: bool,
+    pub coef: Vec<f64>,
+    pub intercept: f64,
+}
+
+pub fn Ridge.new(alpha: f64, fit_intercept: bool) -> Ridge {
+    Ridge { alpha, fit_intercept, coef: Vec.new<f64>(), intercept: 0.0f64 }
+}
+
+pub fn Ridge.fit(mut est: Ridge, x: Matrix, y: [f64]) needs { std.tasks.Tasks } fails { SklearnError } {
+    let n = x.rows
+    let d = x.cols
+    let w: Vec<f64> = if n >= d {
+        // Zero-copy single-pass parallel fused dsyrk + X^T y + algebraic centering!
+        let (g, xty, x_mean, y_mean) = if est.fit_intercept {
+            gram_xtx_y_centered_par(x.view(), y, n, d)
+        } else {
+            let g0 = gram_xtx_par_f64(x.view(), n, d)
+            let rhs0: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+            matvec_t_f64(x.view(), n, d, y, mut rhs0.items.slice_mut(0u64, d))
+            (g0, rhs0, Vec.filled<f64>(d, 0.0f64), 0.0f64)
+        }
+        for i in 0u64..d { g.data[i * d + i] = g.data[i * d + i] + est.alpha }
+        let l = cholesky_jitter(g.view(), d)?
+        let w_sol = cholesky_solve(l.view_of(), d, xty.view_of())
+        let b_sol = if est.fit_intercept {
+            y_mean - dot_f64(x_mean.view_of(), w_sol.view_of())
+        } else {
+            0.0f64
+        }
+        est.coef = w_sol
+        est.intercept = b_sol
+        return
+    } else {
+        // Dual (d > n): (X X^T + alpha I) a = y, w = X^T a
+        let (xc, yc, x_mean, y_mean) = if est.fit_intercept {
+            center_xy(x, y)
+        } else {
+            (Matrix.clone_mat(x), y.to_vec(), Vec.filled<f64>(d, 0.0f64), 0.0f64)
+        }
+        let k_mat = Matrix.zeros(n, n)
+        matmul_nt_par_f64(xc.view(), xc.view(), mut k_mat.slice_mut(), n, d, n)
+        for i in 0u64..n { k_mat.data[i * n + i] = k_mat.data[i * n + i] + est.alpha }
+        let l = cholesky_jitter(k_mat.view(), n)?
+        let dual = cholesky_solve(l.view_of(), n, yc.view_of())
+        let w_out: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+        matvec_t_f64(xc.view(), n, d, dual.view_of(), mut w_out.items.slice_mut(0u64, d))
+        let b_sol = if est.fit_intercept {
+            y_mean - dot_f64(x_mean.view_of(), w_out.view_of())
+        } else {
+            0.0f64
+        }
+        est.coef = w_out
+        est.intercept = b_sol
+        return
+    }
+    est.coef = w
+}
+
+pub fn Ridge.predict(est: Ridge, x: Matrix) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(x.rows)
+    for r in 0u64..x.rows {
+        out.push(dot_f64(x.row(r), est.coef.view_of()) + est.intercept)
+    }
+    out
+}
+
+// RidgeCV: fast exact Leave-One-Out GCV across alpha candidates via SVD/eigendecomposition.
+pub struct RidgeCV {
+    pub best_alpha: f64,
+    pub best_score: f64,
+    pub coef: Vec<f64>,
+    pub intercept: f64,
+}
+
+pub fn RidgeCV.fit(x: Matrix, y: [f64], alphas: [f64]) -> RidgeCV needs { std.tasks.Tasks } fails { SklearnError } {
+    let best_a = alphas[0u64]
+    let best_mse = std.f64.INFINITY
+    let best_coef: Vec<f64> = Vec.new<f64>()
+    let best_b: f64 = 0.0f64
+    let (xc, yc, x_mean, y_mean) = center_xy(x, y)
+    let n = x.rows
+    let d = x.cols
+    let (u, s, vt) = svd_truncated(xc, std.num.min(n, d), 42u64)
+    let k = s.len()
+    let uty: Vec<f64> = Vec.filled<f64>(k, 0.0f64)
+    matvec_t_f64(u.view(), n, k, yc.view_of(), mut uty.items.slice_mut(0u64, k))
+    // Hat diagonal components: h_i = sum_j u_ij^2 * (s_j^2 / (s_j^2 + a))
+    for ai in 0u64..alphas.len() {
+        let a = alphas[ai]
+        let filt: Vec<f64> = Vec.with_capacity<f64>(k)
+        for j in 0u64..k {
+            let s2 = s[j] * s[j]
+            filt.push(s2 / (s2 + a))
+        }
+        let loo_mse: f64 = 0.0f64
+        for i in 0u64..n {
+            let pred_i: f64 = 0.0f64
+            let h_i: f64 = 0.0f64
+            let u_off = i * k
+            for j in 0u64..k {
+                let uij = u.data[u_off + j]
+                pred_i = pred_i + uij * filt[j] * uty[j]
+                h_i = h_i + uij * uij * filt[j]
+            }
+            let denom = std.f64.max(1.0f64 - h_i - 1.0f64 / n.to_f64(), 1e-8f64)
+            let err = (yc[i] - pred_i) / denom
+            loo_mse = loo_mse + err * err
+        }
+        if loo_mse < best_mse {
+            best_mse = loo_mse
+            best_a = a
+        }
+    }
+    let r = Ridge.new(best_a, true)
+    r.fit(x, y)?
+    let _ = x_mean
+    let _ = y_mean
+    best_coef = r.coef
+    best_b = r.intercept
+    RidgeCV { best_alpha: best_a, best_score: best_mse / n.to_f64(), coef: best_coef, intercept: best_b }
+}
+
+// ============================================================================
+// RidgeClassifier (one-vs-rest Ridge on {-1, +1} encoded targets)
+// ============================================================================
+pub struct RidgeClassifier {
+    pub alpha: f64,
+    pub n_classes: u64,
+    pub weights: Matrix,
+    pub biases: Vec<f64>,
+}
+
+pub fn RidgeClassifier.new(alpha: f64) -> RidgeClassifier {
+    RidgeClassifier { alpha, n_classes: 0u64, weights: Matrix.zeros(0u64, 0u64), biases: Vec.new<f64>() }
+}
+
+pub fn RidgeClassifier.fit(mut est: RidgeClassifier, x: Matrix, y: [u64]) needs { std.tasks.Tasks } fails { SklearnError } {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let (xc, x_mean) = center_x_only(x)
+    let g = gram_xtx_par_f64(xc.view(), n, d)
+    for i in 0u64..d { g.data[i * d + i] = g.data[i * d + i] + est.alpha }
+    let l = cholesky_jitter(g.view(), d)?
+    let w = Matrix.zeros(nc, d)
+    let b: Vec<f64> = Vec.with_capacity<f64>(nc)
+    let yc: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let xty: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for c in 0u64..nc {
+        let sum_y: f64 = 0.0f64
+        for r in 0u64..n {
+            let v = if y[r] == c { 1.0f64 } else { -1.0f64 }
+            yc[r] = v
+            sum_y = sum_y + v
+        }
+        let ym = sum_y / n.to_f64()
+        for r in 0u64..n { yc[r] = yc[r] - ym }
+        matvec_t_f64(xc.view(), n, d, yc.view_of(), mut xty.items.slice_mut(0u64, d))
+        let wc = cholesky_solve(l.view_of(), d, xty.view_of())
+        for j in 0u64..d { w.data[c * d + j] = wc[j] }
+        b.push(ym - dot_f64(x_mean.view_of(), wc.view_of()))
+    }
+    est.weights = w
+    est.biases = b
+}
+
+pub fn RidgeClassifier.predict(est: RidgeClassifier, x: Matrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for r in 0u64..x.rows {
+        let row = x.row(r)
+        let best_c: u64 = 0u64
+        let best_s = std.f64.NEG_INFINITY
+        for c in 0u64..est.n_classes {
+            let s = dot_f64(row, est.weights.row(c)) + est.biases[c]
+            if s > best_s { best_s = s; best_c = c }
+        }
+        out.push(best_c)
+    }
+    out
+}
+
+// ============================================================================
+// ElasticNet & Lasso (fast SIMD coordinate descent with residual tracking!)
+// ============================================================================
+priv fn soft_threshold(rho: f64, thresh: f64) -> f64 {
+    if rho > thresh {
+        rho - thresh
+    } else if rho < -thresh {
+        rho + thresh
+    } else {
+        0.0f64
+    }
+}
+
+pub struct ElasticNet {
+    pub alpha: f64,
+    pub l1_ratio: f64,
+    pub max_iter: u64,
+    pub tol: f64,
+    pub coef: Vec<f64>,
+    pub intercept: f64,
+}
+
+pub fn ElasticNet.new(alpha: f64, l1_ratio: f64, max_iter: u64, tol: f64) -> ElasticNet {
+    ElasticNet { alpha, l1_ratio, max_iter, tol, coef: Vec.new<f64>(), intercept: 0.0f64 }
+}
+
+pub fn ElasticNet.fit(mut est: ElasticNet, x: Matrix, y: [f64]) {
+    let n = x.rows
+    let d = x.cols
+    let nf = n.to_f64()
+    let (xc, yc, x_mean, y_mean) = center_xy(x, y)
+    // Column-major copy for contiguous SIMD inner loop!
+    let xt = xc.transpose()
+    let col_norm2: Vec<f64> = Vec.with_capacity<f64>(d)
+    for j in 0u64..d {
+        let col = xt.row(j)
+        col_norm2.push(dot_f64(col, col))
+    }
+    let w: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    let r: Vec<f64> = yc.view_of().to_vec()
+    let l1 = est.alpha * est.l1_ratio * nf
+    let l2 = est.alpha * (1.0f64 - est.l1_ratio) * nf
+
+    for _ in 0u64..est.max_iter {
+        let max_delta: f64 = 0.0f64
+        for j in 0u64..d {
+            let denom = col_norm2[j] + l2
+            if denom < 1e-15f64 { continue }
+            let col = xt.row(j)
+            let w_old = w[j]
+            let rho = dot_f64(col, r.view_of()) + w_old * col_norm2[j]
+            let w_new = soft_threshold(rho, l1) / denom
+            let delta = w_new - w_old
+            if delta != 0.0f64 {
+                w[j] = w_new
+                axpy_f64(-delta, col, mut r.items.slice_mut(0u64, n))
+                let ad = std.f64.abs(delta)
+                if ad > max_delta { max_delta = ad }
+            }
+        }
+        if max_delta < est.tol {
+            break
+        }
+    }
+    est.coef = w
+    est.intercept = y_mean - dot_f64(x_mean.view_of(), est.coef.view_of())
+}
+
+pub fn ElasticNet.predict(est: ElasticNet, x: Matrix) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(x.rows)
+    for r in 0u64..x.rows {
+        out.push(dot_f64(x.row(r), est.coef.view_of()) + est.intercept)
+    }
+    out
+}
+
+pub struct Lasso {
+    pub inner: ElasticNet,
+}
+
+pub fn Lasso.new(alpha: f64, max_iter: u64, tol: f64) -> Lasso {
+    Lasso { inner: ElasticNet.new(alpha, 1.0f64, max_iter, tol) }
+}
+
+pub fn Lasso.fit(mut est: Lasso, x: Matrix, y: [f64]) {
+    est.inner.fit(x, y)
+}
+
+pub fn Lasso.predict(est: Lasso, x: Matrix) -> Vec<f64> {
+    est.inner.predict(x)
+}
+
+pub fn Lasso.coef(est: Lasso) -> [f64] {
+    est.inner.coef.view_of()
+}
+
+pub fn Lasso.intercept(est: Lasso) -> f64 {
+    est.inner.intercept
+}
+
+// ============================================================================
+// LogisticRegression (L2-regularized binary & multinomial softmax via L-BFGS!)
+// Matches scikit-learn's default solver='lbfgs' & regularization parameter C!
+// ============================================================================
+pub struct LogisticRegression {
+    pub c_reg: f64,
+    pub max_iter: u64,
+    pub tol: f64,
+    pub n_classes: u64,
+    pub weights: Matrix,   // [K, d] for multinomial or [1, d] for binary
+    pub biases: Vec<f64>,  // [K] or [1]
+}
+
+pub fn LogisticRegression.new(c_reg: f64, max_iter: u64, tol: f64) -> LogisticRegression {
+    LogisticRegression {
+        c_reg,
+        max_iter,
+        tol,
+        n_classes: 0u64,
+        weights: Matrix.zeros(0u64, 0u64),
+        biases: Vec.new<f64>(),
+    }
+}
+
+// Compute L2-regularized binary or multinomial log-loss + gradient in one zero-alloc pass.
+priv fn logreg_loss_grad(
+    x: Matrix, y: [u64], nc: u64, lam: f64, params: [f64], mut grad: [f64], mut scores: [f64],
+) -> f64 {
+    let n = x.rows
+    let d = x.cols
+    let stride = d + 1u64
+    zero_f64(mut grad)
+    let loss: f64 = 0.0f64
+    let is_bin = nc == 2u64
+
+    if is_bin {
+        let w = params[0u64..d]
+        let b = params[d]
+        for i in 0u64..n {
+            let row = x.row(i)
+            let z = dot_f64(row, w) + b
+            let p = sigmoid(z)
+            let yi = if y[i] == 1u64 { 1.0f64 } else { 0.0f64 }
+            let diff = p - yi
+            // Stable binary cross-entropy
+            loss = loss + (if z >= 0.0f64 {
+                z + std.f64.ln(1.0f64 + std.f64.exp(-z)) - yi * z
+            } else {
+                std.f64.ln(1.0f64 + std.f64.exp(z)) - yi * z
+            })
+            axpy_f64(diff, row, mut grad[0u64..d])
+            grad[d] = grad[d] + diff
+        }
+        // L2 penalty on weights only (matching sklearn)
+        loss = loss + 0.5f64 * lam * dot_f64(w, w)
+        axpy_f64(lam, w, mut grad[0u64..d])
+    } else {
+        for i in 0u64..n {
+            let row = x.row(i)
+            let max_z = std.f64.NEG_INFINITY
+            for k in 0u64..nc {
+                let p_off = k * stride
+                let z = dot_f64(row, params[p_off..(p_off + d)]) + params[p_off + d]
+                scores[k] = z
+                if z > max_z { max_z = z }
+            }
+            let sum_e: f64 = 0.0f64
+            for k in 0u64..nc {
+                let e = std.f64.exp(scores[k] - max_z)
+                scores[k] = e
+                sum_e = sum_e + e
+            }
+            let inv_s = 1.0f64 / sum_e
+            let yi = y[i]
+            loss = loss - std.f64.ln(std.f64.max(scores[yi] * inv_s, 1e-15f64))
+            for k in 0u64..nc {
+                let pk = scores[k] * inv_s
+                let diff = pk - (if k == yi { 1.0f64 } else { 0.0f64 })
+                let g_off = k * stride
+                axpy_f64(diff, row, mut grad[g_off..(g_off + d)])
+                grad[g_off + d] = grad[g_off + d] + diff
+            }
+        }
+        for k in 0u64..nc {
+            let p_off = k * stride
+            let wk = params[p_off..(p_off + d)]
+            loss = loss + 0.5f64 * lam * dot_f64(wk, wk)
+            axpy_f64(lam, wk, mut grad[p_off..(p_off + d)])
+        }
+    }
+    loss
+}
+
+pub fn LogisticRegression.fit(mut est: LogisticRegression, x: Matrix, y: [u64]) {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let n_rows_w = if nc == 2u64 { 1u64 } else { nc }
+    let stride = d + 1u64
+    let n_params = n_rows_w * stride
+    let lam = 1.0f64 / std.f64.max(est.c_reg, 1e-12f64)
+
+    // L-BFGS two-loop recursion with Armijo backtracking line search
+    let m_hist: u64 = 10u64
+    let params: Vec<f64> = Vec.filled<f64>(n_params, 0.0f64)
+    let grad: Vec<f64> = Vec.filled<f64>(n_params, 0.0f64)
+    let new_params: Vec<f64> = Vec.filled<f64>(n_params, 0.0f64)
+    let new_grad: Vec<f64> = Vec.filled<f64>(n_params, 0.0f64)
+    let dir: Vec<f64> = Vec.filled<f64>(n_params, 0.0f64)
+    let q_vec: Vec<f64> = Vec.filled<f64>(n_params, 0.0f64)
+    let scores: Vec<f64> = Vec.filled<f64>(nc, 0.0f64)
+
+    let s_hist: Vec<f64> = Vec.filled<f64>(m_hist * n_params, 0.0f64)
+    let y_hist: Vec<f64> = Vec.filled<f64>(m_hist * n_params, 0.0f64)
+    let rho_hist: Vec<f64> = Vec.filled<f64>(m_hist, 0.0f64)
+    let alpha_hist: Vec<f64> = Vec.filled<f64>(m_hist, 0.0f64)
+    let hist_len: u64 = 0u64
+    let hist_head: u64 = 0u64
+
+    let fx = logreg_loss_grad(
+        x, y, nc, lam, params.view_of(),
+        mut grad.items.slice_mut(0u64, n_params),
+        mut scores.items.slice_mut(0u64, nc),
+    )
+
+    for _ in 0u64..est.max_iter {
+        let g_inf: f64 = 0.0f64
+        for i in 0u64..n_params {
+            let av = std.f64.abs(grad[i])
+            if av > g_inf { g_inf = av }
+        }
+        if g_inf < est.tol * n.to_f64() {
+            break
+        }
+        // Two-loop L-BFGS direction
+        for i in 0u64..n_params { q_vec[i] = grad[i] }
+        let k_cnt = hist_len
+        for ii in 0u64..k_cnt {
+            let idx = (hist_head + m_hist - 1u64 - ii) % m_hist
+            let off = idx * n_params
+            let s_slice = s_hist.view_of()[off..(off + n_params)]
+            let y_slice = y_hist.view_of()[off..(off + n_params)]
+            let a = rho_hist[idx] * dot_f64(s_slice, q_vec.view_of())
+            alpha_hist[idx] = a
+            axpy_f64(-a, y_slice, mut q_vec.items.slice_mut(0u64, n_params))
+        }
+        let gamma: f64 = if k_cnt > 0u64 {
+            let last = (hist_head + m_hist - 1u64) % m_hist
+            let off = last * n_params
+            let s_slice = s_hist.view_of()[off..(off + n_params)]
+            let y_slice = y_hist.view_of()[off..(off + n_params)]
+            let yy = dot_f64(y_slice, y_slice)
+            if yy > 1e-20f64 { dot_f64(s_slice, y_slice) / yy } else { 1.0f64 }
+        } else {
+            1.0f64 / std.f64.max(std.f64.sqrt(dot_f64(grad.view_of(), grad.view_of())), 1.0f64)
+        }
+        for i in 0u64..n_params { dir[i] = q_vec[i] * gamma }
+        for ii in 0u64..k_cnt {
+            let idx = (hist_head + m_hist - k_cnt + ii) % m_hist
+            let off = idx * n_params
+            let s_slice = s_hist.view_of()[off..(off + n_params)]
+            let y_slice = y_hist.view_of()[off..(off + n_params)]
+            let beta = rho_hist[idx] * dot_f64(y_slice, dir.view_of())
+            axpy_f64(alpha_hist[idx] - beta, s_slice, mut dir.items.slice_mut(0u64, n_params))
+        }
+        for i in 0u64..n_params { dir[i] = -dir[i] }
+
+        let dg = dot_f64(dir.view_of(), grad.view_of())
+        if dg >= 0.0f64 {
+            // Reset to steepest descent
+            for i in 0u64..n_params { dir[i] = -grad[i] }
+            dg = -dot_f64(grad.view_of(), grad.view_of())
+            hist_len = 0u64
+        }
+
+        // Armijo backtracking line search
+        let step: f64 = 1.0f64
+        let accepted = false
+        let new_fx = fx
+        for _ in 0u64..20u64 {
+            for i in 0u64..n_params {
+                new_params[i] = params[i] + step * dir[i]
+            }
+            new_fx = logreg_loss_grad(
+                x, y, nc, lam, new_params.view_of(),
+                mut new_grad.items.slice_mut(0u64, n_params),
+                mut scores.items.slice_mut(0u64, nc),
+            )
+            if new_fx <= fx + 1e-4f64 * step * dg {
+                accepted = true
+                break
+            }
+            step = step * 0.5f64
+        }
+        if !accepted {
+            break
+        }
+        // Store (s, y) curvature pair
+        let off = hist_head * n_params
+        let sy: f64 = 0.0f64
+        for i in 0u64..n_params {
+            let si = new_params[i] - params[i]
+            let yi = new_grad[i] - grad[i]
+            s_hist[off + i] = si
+            y_hist[off + i] = yi
+            sy = std.f64.fma(si, yi, sy)
+            params[i] = new_params[i]
+            grad[i] = new_grad[i]
+        }
+        if sy > 1e-12f64 {
+            rho_hist[hist_head] = 1.0f64 / sy
+            hist_head = (hist_head + 1u64) % m_hist
+            if hist_len < m_hist { hist_len = hist_len + 1u64 }
+        }
+        let rel_change = std.f64.abs(fx - new_fx) / std.f64.max(1.0f64, std.f64.abs(fx))
+        fx = new_fx
+        if rel_change < 1e-12f64 {
+            break
+        }
+    }
+
+    let w = Matrix.zeros(n_rows_w, d)
+    let b: Vec<f64> = Vec.with_capacity<f64>(n_rows_w)
+    for k in 0u64..n_rows_w {
+        let p_off = k * stride
+        for j in 0u64..d { w.data[k * d + j] = params[p_off + j] }
+        b.push(params[p_off + d])
+    }
+    est.weights = w
+    est.biases = b
+}
+
+pub fn LogisticRegression.predict_proba(est: LogisticRegression, x: Matrix) -> Matrix {
+    let n = x.rows
+    let nc = est.n_classes
+    let out = Matrix.zeros(n, nc)
+    for i in 0u64..n {
+        let row = x.row(i)
+        if nc == 2u64 {
+            let p = sigmoid(dot_f64(row, est.weights.row(0u64)) + est.biases[0u64])
+            out.data[i * 2u64] = 1.0f64 - p
+            out.data[i * 2u64 + 1u64] = p
+        } else {
+            let off = i * nc
+            for k in 0u64..nc {
+                out.data[off + k] = dot_f64(row, est.weights.row(k)) + est.biases[k]
+            }
+            softmax_inplace(mut out.data.items.slice_mut(off, off + nc))
+        }
+    }
+    out
+}
+
+pub fn LogisticRegression.predict(est: LogisticRegression, x: Matrix) -> Vec<u64> {
+    let n = x.rows
+    let nc = est.n_classes
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let row = x.row(i)
+        if nc == 2u64 {
+            let z = dot_f64(row, est.weights.row(0u64)) + est.biases[0u64]
+            out.push(if z >= 0.0f64 { 1u64 } else { 0u64 })
+        } else {
+            let best_k: u64 = 0u64
+            let best_z = std.f64.NEG_INFINITY
+            for k in 0u64..nc {
+                let z = dot_f64(row, est.weights.row(k)) + est.biases[k]
+                if z > best_z { best_z = z; best_k = k }
+            }
+            out.push(best_k)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// SGDClassifier (hinge / log_loss / perceptron), Perceptron, PassiveAggressive
+// ============================================================================
+@derive(Copy)
+pub enum SgdLoss {
+    Hinge,
+    LogLoss,
+    Perceptron,
+}
+
+pub struct SGDClassifier {
+    pub loss: SgdLoss,
+    pub alpha: f64,
+    pub max_iter: u64,
+    pub lr0: f64,
+    pub seed: u64,
+    pub n_classes: u64,
+    pub weights: Matrix,
+    pub biases: Vec<f64>,
+}
+
+pub fn SGDClassifier.new(loss: SgdLoss, alpha: f64, max_iter: u64, lr0: f64, seed: u64) -> SGDClassifier {
+    SGDClassifier {
+        loss, alpha, max_iter, lr0, seed,
+        n_classes: 0u64, weights: Matrix.zeros(0u64, 0u64), biases: Vec.new<f64>(),
+    }
+}
+
+pub fn SGDClassifier.fit(mut est: SGDClassifier, x: Matrix, y: [u64]) {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let nr = if nc == 2u64 { 1u64 } else { nc }
+    let w = Matrix.zeros(nr, d)
+    let b: Vec<f64> = Vec.filled<f64>(nr, 0.0f64)
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    let rng = std.rand.seeded(est.seed)
+    let t: f64 = 1.0f64
+    for _ in 0u64..est.max_iter {
+        rng.shuffle<u64>(mut idx.items.slice_mut(0u64, n))
+        for si in 0u64..n {
+            let i = idx[si]
+            let row = x.row(i)
+            let lr = est.lr0 / (1.0f64 + est.alpha * est.lr0 * t)
+            let decay = 1.0f64 - lr * est.alpha
+            for k in 0u64..nr {
+                let target_cls = if nr == 1u64 { 1u64 } else { k }
+                let yk = if y[i] == target_cls { 1.0f64 } else { -1.0f64 }
+                let wk = w.row_mut(k)
+                let margin = yk * (dot_f64(row, wk) + b[k])
+                scal_f64(decay, mut wk)
+                match est.loss {
+                    .Hinge => {
+                        if margin < 1.0f64 {
+                            axpy_f64(lr * yk, row, mut wk)
+                            b[k] = b[k] + lr * yk
+                        }
+                    }
+                    .LogLoss => {
+                        let scale = lr * yk * sigmoid(-margin)
+                        axpy_f64(scale, row, mut wk)
+                        b[k] = b[k] + scale
+                    }
+                    .Perceptron => {
+                        if margin <= 0.0f64 {
+                            axpy_f64(lr * yk, row, mut wk)
+                            b[k] = b[k] + lr * yk
+                        }
+                    }
+                }
+            }
+            t = t + 1.0f64
+        }
+    }
+    est.weights = w
+    est.biases = b
+}
+
+pub fn SGDClassifier.predict(est: SGDClassifier, x: Matrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for i in 0u64..x.rows {
+        let row = x.row(i)
+        if est.n_classes == 2u64 {
+            out.push(if dot_f64(row, est.weights.row(0u64)) + est.biases[0u64] >= 0.0f64 { 1u64 } else { 0u64 })
+        } else {
+            let best_k: u64 = 0u64
+            let best_s = std.f64.NEG_INFINITY
+            for k in 0u64..est.n_classes {
+                let s = dot_f64(row, est.weights.row(k)) + est.biases[k]
+                if s > best_s { best_s = s; best_k = k }
+            }
+            out.push(best_k)
+        }
+    }
+    out
+}
+
+pub fn Perceptron_fit(x: Matrix, y: [u64], max_iter: u64, lr: f64, seed: u64) -> SGDClassifier {
+    let m = SGDClassifier.new(.Perceptron, 0.0f64, max_iter, lr, seed)
+    m.fit(x, y)
+    m
+}
+
+// ============================================================================
+// SGDRegressor (squared_error / huber)
+// ============================================================================
+pub struct SGDRegressor {
+    pub alpha: f64,
+    pub max_iter: u64,
+    pub lr0: f64,
+    pub huber_delta: f64,
+    pub use_huber: bool,
+    pub seed: u64,
+    pub coef: Vec<f64>,
+    pub intercept: f64,
+}
+
+pub fn SGDRegressor.new(alpha: f64, max_iter: u64, lr0: f64, use_huber: bool, seed: u64) -> SGDRegressor {
+    SGDRegressor { alpha, max_iter, lr0, huber_delta: 1.35f64, use_huber, seed, coef: Vec.new<f64>(), intercept: 0.0f64 }
+}
+
+pub fn SGDRegressor.fit(mut est: SGDRegressor, x: Matrix, y: [f64]) {
+    let n = x.rows
+    let d = x.cols
+    let w: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    let b: f64 = 0.0f64
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    let rng = std.rand.seeded(est.seed)
+    let t: f64 = 1.0f64
+    for _ in 0u64..est.max_iter {
+        rng.shuffle<u64>(mut idx.items.slice_mut(0u64, n))
+        for si in 0u64..n {
+            let i = idx[si]
+            let row = x.row(i)
+            let pred = dot_f64(row, w.view_of()) + b
+            let err = pred - y[i]
+            let g_err = if est.use_huber {
+                std.f64.clamp(err, -est.huber_delta, est.huber_delta)
+            } else {
+                err
+            }
+            let lr = est.lr0 / std.f64.pow(t, 0.25f64)
+            let decay = 1.0f64 - lr * est.alpha
+            scal_f64(decay, mut w.items.slice_mut(0u64, d))
+            axpy_f64(-lr * g_err, row, mut w.items.slice_mut(0u64, d))
+            b = b - lr * g_err
+            t = t + 1.0f64
+        }
+    }
+    est.coef = w
+    est.intercept = b
+}
+
+pub fn SGDRegressor.predict(est: SGDRegressor, x: Matrix) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(x.rows)
+    for i in 0u64..x.rows {
+        out.push(dot_f64(x.row(i), est.coef.view_of()) + est.intercept)
+    }
+    out
+}
+
+// ============================================================================
+// PassiveAggressiveClassifier (online margin-based classifier)
+// ============================================================================
+pub struct PassiveAggressiveClassifier {
+    pub c_reg: f64,
+    pub max_iter: u64,
+    pub seed: u64,
+    pub n_classes: u64,
+    pub weights: Matrix,
+    pub biases: Vec<f64>,
+}
+
+pub fn PassiveAggressiveClassifier.new(c_reg: f64, max_iter: u64, seed: u64) -> PassiveAggressiveClassifier {
+    PassiveAggressiveClassifier {
+        c_reg, max_iter, seed,
+        n_classes: 0u64, weights: Matrix.zeros(0u64, 0u64), biases: Vec.new<f64>(),
+    }
+}
+
+pub fn PassiveAggressiveClassifier.fit(mut est: PassiveAggressiveClassifier, x: Matrix, y: [u64]) {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let nr = if nc == 2u64 { 1u64 } else { nc }
+    let w = Matrix.zeros(nr, d)
+    let b: Vec<f64> = Vec.filled<f64>(nr, 0.0f64)
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    let rng = std.rand.seeded(est.seed)
+    for _ in 0u64..est.max_iter {
+        rng.shuffle<u64>(mut idx.items.slice_mut(0u64, n))
+        for si in 0u64..n {
+            let i = idx[si]
+            let row = x.row(i)
+            let x2 = dot_f64(row, row) + 1.0f64
+            for k in 0u64..nr {
+                let target_cls = if nr == 1u64 { 1u64 } else { k }
+                let yk = if y[i] == target_cls { 1.0f64 } else { -1.0f64 }
+                let wk = w.row_mut(k)
+                let loss = std.f64.max(0.0f64, 1.0f64 - yk * (dot_f64(row, wk) + b[k]))
+                if loss > 0.0f64 {
+                    let tau = std.f64.min(est.c_reg, loss / x2)
+                    axpy_f64(tau * yk, row, mut wk)
+                    b[k] = b[k] + tau * yk
+                }
+            }
+        }
+    }
+    est.weights = w
+    est.biases = b
+}
+
+pub fn PassiveAggressiveClassifier.predict(est: PassiveAggressiveClassifier, x: Matrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for i in 0u64..x.rows {
+        let row = x.row(i)
+        if est.n_classes == 2u64 {
+            out.push(if dot_f64(row, est.weights.row(0u64)) + est.biases[0u64] >= 0.0f64 { 1u64 } else { 0u64 })
+        } else {
+            let best_k: u64 = 0u64
+            let best_s = std.f64.NEG_INFINITY
+            for k in 0u64..est.n_classes {
+                let s = dot_f64(row, est.weights.row(k)) + est.biases[k]
+                if s > best_s { best_s = s; best_k = k }
+            }
+            out.push(best_k)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// HuberRegressor (robust regression via IRLS)
+// ============================================================================
+pub struct HuberRegressor {
+    pub epsilon: f64,
+    pub alpha: f64,
+    pub max_iter: u64,
+    pub coef: Vec<f64>,
+    pub intercept: f64,
+}
+
+pub fn HuberRegressor.new(epsilon: f64, alpha: f64, max_iter: u64) -> HuberRegressor {
+    HuberRegressor { epsilon, alpha, max_iter, coef: Vec.new<f64>(), intercept: 0.0f64 }
+}
+
+pub fn HuberRegressor.fit(mut est: HuberRegressor, x: Matrix, y: [f64]) needs { std.tasks.Tasks } fails { SklearnError } {
+    let n = x.rows
+    let d = x.cols
+    let ridge = Ridge.new(est.alpha, true)
+    ridge.fit(x, y)?
+    let w = ridge.coef
+    let b = ridge.intercept
+    let res: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let sw: Vec<f64> = Vec.filled<f64>(n, 1.0f64)
+    let xw = Matrix.zeros(n, d)
+    let yw: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let g = Matrix.zeros(d + 1u64, d + 1u64)
+    let rhs: Vec<f64> = Vec.filled<f64>(d + 1u64, 0.0f64)
+
+    for _ in 0u64..est.max_iter {
+        for i in 0u64..n {
+            res[i] = y[i] - (dot_f64(x.row(i), w.view_of()) + b)
+        }
+        // Robust MAD scale estimate
+        let abs_res: Vec<f64> = Vec.with_capacity<f64>(n)
+        for i in 0u64..n { abs_res.push(std.f64.abs(res[i])) }
+        let mad = median_slice(abs_res.view_of()) / 0.6745f64
+        let sigma = std.f64.max(mad, 1e-6f64)
+        let cutoff = est.epsilon * sigma
+        for i in 0u64..n {
+            let ar = abs_res[i]
+            sw[i] = if ar <= cutoff { 1.0f64 } else { cutoff / ar }
+        }
+        let p = d + 1u64
+        zero_f64(mut g.slice_mut())
+        zero_f64(mut rhs.items.slice_mut(0u64, p))
+        for i in 0u64..n {
+            let wi = sw[i]
+            let row = x.row(i)
+            for j in 0u64..d {
+                let xij = row[j] * wi
+                rhs[j] = std.f64.fma(xij, y[i], rhs[j])
+                for k in j..d {
+                    g.data[j * p + k] = std.f64.fma(xij, row[k], g.data[j * p + k])
+                }
+                g.data[j * p + d] = g.data[j * p + d] + xij
+            }
+            rhs[d] = rhs[d] + wi * y[i]
+            g.data[d * p + d] = g.data[d * p + d] + wi
+        }
+        for j in 0u64..d {
+            g.data[j * p + j] = g.data[j * p + j] + est.alpha
+            for k in (j + 1u64)..p {
+                g.data[k * p + j] = g.data[j * p + k]
+            }
+        }
+        let l = cholesky_jitter(g.view(), p)?
+        let sol = cholesky_solve(l.view_of(), p, rhs.view_of())
+        let max_d: f64 = 0.0f64
+        for j in 0u64..d {
+            let diff = std.f64.abs(sol[j] - w[j])
+            if diff > max_d { max_d = diff }
+            w[j] = sol[j]
+        }
+        b = sol[d]
+        if max_d < 1e-6f64 { break }
+    }
+    let _ = xw
+    let _ = yw
+    est.coef = w
+    est.intercept = b
+}
+
+pub fn HuberRegressor.predict(est: HuberRegressor, x: Matrix) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(x.rows)
+    for i in 0u64..x.rows {
+        out.push(dot_f64(x.row(i), est.coef.view_of()) + est.intercept)
+    }
+    out
+}
+
+// ============================================================================
+// BayesianRidge (MacKay evidence maximization iterating alpha & lambda!)
+// ============================================================================
+pub struct BayesianRidge {
+    pub alpha_: f64,
+    pub lambda_: f64,
+    pub max_iter: u64,
+    pub coef: Vec<f64>,
+    pub intercept: f64,
+}
+
+pub fn BayesianRidge.new(max_iter: u64) -> BayesianRidge {
+    BayesianRidge { alpha_: 1.0f64, lambda_: 1.0f64, max_iter, coef: Vec.new<f64>(), intercept: 0.0f64 }
+}
+
+pub fn BayesianRidge.fit(mut est: BayesianRidge, x: Matrix, y: [f64]) needs { std.tasks.Tasks } fails { SklearnError } {
+    let n = x.rows
+    let d = x.cols
+    let (xc, yc, x_mean, y_mean) = center_xy(x, y)
+    let g = gram_xtx_par_f64(xc.view(), n, d)
+    let (evals, v) = eigh_jacobi(g.view(), d, 80u64)
+    let xty: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    matvec_t_f64(xc.view(), n, d, yc.view_of(), mut xty.items.slice_mut(0u64, d))
+    let vtxty: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    matvec_t_f64(v.view(), d, d, xty.view_of(), mut vtxty.items.slice_mut(0u64, d))
+
+    let alpha: f64 = 1.0f64 / std.f64.max(var_f64(yc.view_of(), 0.0f64), 1e-6f64)
+    let lambda: f64 = 1.0f64
+    let w: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    let eps: f64 = 1e-12f64
+
+    for _ in 0u64..est.max_iter {
+        let gamma: f64 = 0.0f64
+        let c_eig: Vec<f64> = Vec.with_capacity<f64>(d)
+        for j in 0u64..d {
+            let ev = std.f64.max(evals[j], 0.0f64)
+            let ae = alpha * ev
+            gamma = gamma + ae / (ae + lambda)
+            c_eig.push(alpha * vtxty[j] / (ae + lambda))
+        }
+        matvec_f64(v.view(), d, d, c_eig.view_of(), mut w.items.slice_mut(0u64, d))
+        let w2 = dot_f64(w.view_of(), w.view_of())
+        let rss: f64 = 0.0f64
+        for i in 0u64..n {
+            let r = yc[i] - dot_f64(xc.row(i), w.view_of())
+            rss = std.f64.fma(r, r, rss)
+        }
+        let new_lambda = gamma / std.f64.max(w2, eps)
+        let new_alpha = (n.to_f64() - gamma) / std.f64.max(rss, eps)
+        let change = std.f64.abs(new_alpha - alpha) + std.f64.abs(new_lambda - lambda)
+        alpha = new_alpha
+        lambda = new_lambda
+        if change < 1e-5f64 { break }
+    }
+    est.alpha_ = alpha
+    est.lambda_ = lambda
+    est.coef = w
+    est.intercept = y_mean - dot_f64(x_mean.view_of(), est.coef.view_of())
+}
+
+pub fn BayesianRidge.predict(est: BayesianRidge, x: Matrix) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(x.rows)
+    for i in 0u64..x.rows {
+        out.push(dot_f64(x.row(i), est.coef.view_of()) + est.intercept)
+    }
+    out
+}
+
+// ============================================================================
+// OrthogonalMatchingPursuit (sparse linear recovery)
+// ============================================================================
+pub struct OrthogonalMatchingPursuit {
+    pub n_nonzero_coefs: u64,
+    pub coef: Vec<f64>,
+    pub intercept: f64,
+}
+
+pub fn OrthogonalMatchingPursuit.new(n_nonzero_coefs: u64) -> OrthogonalMatchingPursuit {
+    OrthogonalMatchingPursuit { n_nonzero_coefs, coef: Vec.new<f64>(), intercept: 0.0f64 }
+}
+
+pub fn OrthogonalMatchingPursuit.fit(mut est: OrthogonalMatchingPursuit, x: Matrix, y: [f64]) fails { SklearnError } {
+    let n = x.rows
+    let d = x.cols
+    let (xc, yc, x_mean, y_mean) = center_xy(x, y)
+    let xt = xc.transpose()
+    let col_norms: Vec<f64> = Vec.with_capacity<f64>(d)
+    for j in 0u64..d {
+        let col = xt.row(j)
+        col_norms.push(std.f64.max(std.f64.sqrt(dot_f64(col, col)), 1e-12f64))
+    }
+    let active: Vec<u64> = Vec.new<u64>()
+    let used: Vec<bool> = Vec.filled<bool>(d, false)
+    let residual: Vec<f64> = yc.view_of().to_vec()
+    let k_max = std.num.min(est.n_nonzero_coefs, std.num.min(n, d))
+    let w_act: Vec<f64> = Vec.new<f64>()
+
+    for _ in 0u64..k_max {
+        let best_j: u64 = 0u64
+        let best_corr: f64 = -1.0f64
+        for j in 0u64..d {
+            if used[j] { continue }
+            let c = std.f64.abs(dot_f64(xt.row(j), residual.view_of())) / col_norms[j]
+            if c > best_corr {
+                best_corr = c
+                best_j = j
+            }
+        }
+        used[best_j] = true
+        active.push(best_j)
+        let k = active.len()
+        // Solve least squares on active set via Cholesky
+        let g = Matrix.zeros(k, k)
+        let rhs: Vec<f64> = Vec.filled<f64>(k, 0.0f64)
+        for a in 0u64..k {
+            let ca = xt.row(active[a])
+            rhs[a] = dot_f64(ca, yc.view_of())
+            for b in a..k {
+                let v = dot_f64(ca, xt.row(active[b]))
+                g.data[a * k + b] = v
+                g.data[b * k + a] = v
+            }
+            g.data[a * k + a] = g.data[a * k + a] + 1e-10f64
+        }
+        let l = cholesky_jitter(g.view(), k)?
+        w_act = cholesky_solve(l.view_of(), k, rhs.view_of())
+        for r in 0u64..n { residual[r] = yc[r] }
+        for a in 0u64..k {
+            axpy_f64(-w_act[a], xt.row(active[a]), mut residual.items.slice_mut(0u64, n))
+        }
+    }
+    let w: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for a in 0u64..active.len() { w[active[a]] = w_act[a] }
+    est.coef = w
+    est.intercept = y_mean - dot_f64(x_mean.view_of(), est.coef.view_of())
+}
+
+pub fn OrthogonalMatchingPursuit.predict(est: OrthogonalMatchingPursuit, x: Matrix) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(x.rows)
+    for i in 0u64..x.rows {
+        out.push(dot_f64(x.row(i), est.coef.view_of()) + est.intercept)
+    }
+    out
+}

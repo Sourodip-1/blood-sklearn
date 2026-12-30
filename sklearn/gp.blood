@@ -1,0 +1,180 @@
+namespace sklearn
+
+// ============================================================================
+// GaussianProcessRegressor (RBF kernel + Cholesky posterior mean & std + LML)
+// ============================================================================
+pub struct GaussianProcessRegressor {
+    pub length_scale: f64,
+    pub alpha: f64, // observation noise variance
+    pub x_train: Matrix,
+    pub l_chol: Vec<f64>,
+    pub alpha_vec: Vec<f64>,
+    pub lml: f64,
+}
+
+pub fn GaussianProcessRegressor.new(length_scale: f64, alpha: f64) -> GaussianProcessRegressor {
+    GaussianProcessRegressor {
+        length_scale, alpha,
+        x_train: Matrix.zeros(0u64, 0u64),
+        l_chol: Vec.new<f64>(),
+        alpha_vec: Vec.new<f64>(),
+        lml: 0.0f64,
+    }
+}
+
+pub fn GaussianProcessRegressor.fit(mut est: GaussianProcessRegressor, x: Matrix, y: [f64]) needs { std.tasks.Tasks } fails { SklearnError } {
+    let n = x.rows
+    let gamma = 0.5f64 / (est.length_scale * est.length_scale)
+    let k_mat = kernel_matrix_par(x, x, .Rbf, gamma, 3u64, 0.0f64)
+    for i in 0u64..n { k_mat.data[i * n + i] = k_mat.data[i * n + i] + est.alpha }
+    let l = cholesky_jitter(k_mat.view(), n)?
+    let a = cholesky_solve(l.view_of(), n, y)
+    let data_fit = -0.5f64 * dot_f64(y, a.view_of())
+    let complexity = -0.5f64 * log_det_from_cholesky(l.view_of(), n)
+    let cst = -0.5f64 * n.to_f64() * std.f64.ln(std.f64.TAU)
+    est.x_train = Matrix.clone_mat(x)
+    est.l_chol = l
+    est.alpha_vec = a
+    est.lml = data_fit + complexity + cst
+}
+
+// Returns (predictive_mean, predictive_std)
+pub fn GaussianProcessRegressor.predict(est: GaussianProcessRegressor, x: Matrix) -> (Vec<f64>, Vec<f64>) needs { std.tasks.Tasks } {
+    let m = x.rows
+    let n = est.x_train.rows
+    let gamma = 0.5f64 / (est.length_scale * est.length_scale)
+    let k_star = kernel_matrix_par(x, est.x_train, .Rbf, gamma, 3u64, 0.0f64)
+    let mu: Vec<f64> = Vec.filled<f64>(m, 0.0f64)
+    matvec_f64(k_star.view(), m, n, est.alpha_vec.view_of(), mut mu.items.slice_mut(0u64, m))
+    let stds: Vec<f64> = Vec.with_capacity<f64>(m)
+    let v: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let l = est.l_chol.view_of()
+    for i in 0u64..m {
+        let row = k_star.row(i)
+        let v2: f64 = 0.0f64
+        for r in 0u64..n {
+            let s = row[r]
+            for c in 0u64..r { s = s - l[r * n + c] * v[c] }
+            let vr = s / l[r * n + r]
+            v[r] = vr
+            v2 = std.f64.fma(vr, vr, v2)
+        }
+        stds.push(std.f64.sqrt(std.f64.max(1.0f64 - v2, 0.0f64)))
+    }
+    (mu, stds)
+}
+
+// ============================================================================
+// GaussianProcessClassifier (Binary Laplace Approximation via Newton-Raphson!)
+// ============================================================================
+pub struct GaussianProcessClassifier {
+    pub length_scale: f64,
+    pub max_iter: u64,
+    pub x_train: Matrix,
+    pub y_train: Vec<f64>,
+    pub f_hat: Vec<f64>,
+    pub pi_hat: Vec<f64>,
+    pub k_inv_sqrt_w: Vec<f64>, // Cholesky factor B = I + W^(1/2) K W^(1/2)
+}
+
+pub fn GaussianProcessClassifier.new(length_scale: f64, max_iter: u64) -> GaussianProcessClassifier {
+    GaussianProcessClassifier {
+        length_scale, max_iter,
+        x_train: Matrix.zeros(0u64, 0u64),
+        y_train: Vec.new<f64>(), f_hat: Vec.new<f64>(), pi_hat: Vec.new<f64>(),
+        k_inv_sqrt_w: Vec.new<f64>(),
+    }
+}
+
+pub fn GaussianProcessClassifier.fit(mut est: GaussianProcessClassifier, x: Matrix, y: [u64]) needs { std.tasks.Tasks } fails { SklearnError } {
+    let n = x.rows
+    let gamma = 0.5f64 / (est.length_scale * est.length_scale)
+    let k_mat = kernel_matrix_par(x, x, .Rbf, gamma, 3u64, 0.0f64)
+    let yf: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n { yf.push(if y[i] == 1u64 { 1.0f64 } else { 0.0f64 }) }
+    let f: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let pi: Vec<f64> = Vec.filled<f64>(n, 0.5f64)
+    let sw: Vec<f64> = Vec.filled<f64>(n, 0.5f64)
+    let b_mat = Matrix.zeros(n, n)
+    let rhs: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let l_b: Vec<f64> = Vec.new<f64>()
+
+    for _ in 0u64..est.max_iter {
+        for i in 0u64..n {
+            pi[i] = sigmoid(f[i])
+            sw[i] = std.f64.sqrt(std.f64.max(pi[i] * (1.0f64 - pi[i]), 1e-8f64))
+        }
+        for i in 0u64..n {
+            for j in 0u64..n {
+                b_mat.data[i * n + j] = sw[i] * k_mat.data[i * n + j] * sw[j]
+            }
+            b_mat.data[i * n + i] = b_mat.data[i * n + i] + 1.0f64
+        }
+        l_b = cholesky_jitter(b_mat.view(), n)?
+        for i in 0u64..n {
+            rhs[i] = sw[i] * sw[i] * f[i] + (yf[i] - pi[i])
+        }
+        // a = b - W^(1/2) * solve(B, W^(1/2) * K * b)
+        let kb: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+        matvec_f64(k_mat.view(), n, n, rhs.view_of(), mut kb.items.slice_mut(0u64, n))
+        for i in 0u64..n { kb[i] = kb[i] * sw[i] }
+        let solved = cholesky_solve(l_b.view_of(), n, kb.view_of())
+        let a: Vec<f64> = Vec.with_capacity<f64>(n)
+        for i in 0u64..n { a.push(rhs[i] - sw[i] * solved[i]) }
+        let f_new: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+        matvec_f64(k_mat.view(), n, n, a.view_of(), mut f_new.items.slice_mut(0u64, n))
+        let max_d: f64 = 0.0f64
+        for i in 0u64..n {
+            let d = std.f64.abs(f_new[i] - f[i])
+            if d > max_d { max_d = d }
+            f[i] = f_new[i]
+        }
+        if max_d < 1e-5f64 { break }
+    }
+    est.x_train = Matrix.clone_mat(x)
+    est.y_train = yf
+    est.f_hat = f
+    est.pi_hat = pi
+    est.k_inv_sqrt_w = l_b
+}
+
+pub fn GaussianProcessClassifier.predict_proba_pos(est: GaussianProcessClassifier, x: Matrix) -> Vec<f64> needs { std.tasks.Tasks } {
+    let m = x.rows
+    let n = est.x_train.rows
+    let gamma = 0.5f64 / (est.length_scale * est.length_scale)
+    let k_star = kernel_matrix_par(x, est.x_train, .Rbf, gamma, 3u64, 0.0f64)
+    let sw: Vec<f64> = Vec.with_capacity<f64>(n)
+    let grad: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        sw.push(std.f64.sqrt(std.f64.max(est.pi_hat[i] * (1.0f64 - est.pi_hat[i]), 1e-8f64)))
+        grad.push(est.y_train[i] - est.pi_hat[i])
+    }
+    let out: Vec<f64> = Vec.with_capacity<f64>(m)
+    let scaled: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let v: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let l = est.k_inv_sqrt_w.view_of()
+    for i in 0u64..m {
+        let row = k_star.row(i)
+        let f_mean = dot_f64(row, grad.view_of())
+        for j in 0u64..n { scaled[j] = sw[j] * row[j] }
+        let v2: f64 = 0.0f64
+        for r in 0u64..n {
+            let s = scaled[r]
+            for c in 0u64..r { s = s - l[r * n + c] * v[c] }
+            let vr = s / l[r * n + r]
+            v[r] = vr
+            v2 = std.f64.fma(vr, vr, v2)
+        }
+        let f_var = std.f64.max(1.0f64 - v2, 0.0f64)
+        // Probit approximation to logistic-Gaussian integral
+        out.push(sigmoid(f_mean / std.f64.sqrt(1.0f64 + (std.f64.PI / 8.0f64) * f_var)))
+    }
+    out
+}
+
+pub fn GaussianProcessClassifier.predict(est: GaussianProcessClassifier, x: Matrix) -> Vec<u64> needs { std.tasks.Tasks } {
+    let p = est.predict_proba_pos(x)
+    let out: Vec<u64> = Vec.with_capacity<u64>(p.len())
+    for i in 0u64..p.len() { out.push(if p[i] >= 0.5f64 { 1u64 } else { 0u64 }) }
+    out
+}

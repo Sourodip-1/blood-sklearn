@@ -1,0 +1,499 @@
+namespace cuda
+
+// Hand-written PTX kernel (zero nvcc, zero libnvrtc needed — compiles via libcuda's built-in JIT!).
+pub fn ptx_saxpy() -> str {
+    r#".version 7.0
+.target sm_50
+.address_size 64
+
+.visible .entry saxpy(
+    .param .u64 x_ptr,
+    .param .u64 y_ptr,
+    .param .f32 alpha,
+    .param .u32 n
+)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<5>;
+    .reg .u64 %rd<7>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    ld.param.u32 %r4, [n];
+    setp.ge.u32 %p1, %r1, %r4;
+    @%p1 bra DONE;
+
+    mul.wide.u32 %rd1, %r1, 4;
+    ld.param.u64 %rd2, [x_ptr];
+    ld.param.u64 %rd3, [y_ptr];
+    add.u64 %rd4, %rd2, %rd1;
+    add.u64 %rd5, %rd3, %rd1;
+    ld.global.f32 %f1, [%rd4];
+    ld.global.f32 %f2, [%rd5];
+    ld.param.f32 %f3, [alpha];
+    fma.rn.f32 %f2, %f3, %f1, %f2;
+    st.global.f32 [%rd5], %f2;
+
+DONE:
+    ret;
+}
+"#
+}
+
+// CUDA C++ ML kernel suite (compiled at runtime via NVRTC — no nvcc required!).
+pub fn ml_kernels_cuda_src() -> str {
+    r#"
+extern "C" {
+
+// Shared-memory 16x16 tiled SGEMM fallback (C[m,n] = A[m,k] @ B[k,n]).
+__global__ void matmul_tiled(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    int M, int K, int N
+) {
+    __shared__ float As[16][16];
+    __shared__ float Bs[16][16];
+    int row = blockIdx.y * 16 + threadIdx.y;
+    int col = blockIdx.x * 16 + threadIdx.x;
+    float acc = 0.0f;
+    for (int t = 0; t < (K + 15) / 16; ++t) {
+        int a_col = t * 16 + threadIdx.x;
+        int b_row = t * 16 + threadIdx.y;
+        As[threadIdx.y][threadIdx.x] = (row < M && a_col < K) ? A[row * K + a_col] : 0.0f;
+        Bs[threadIdx.y][threadIdx.x] = (b_row < K && col < N) ? B[b_row * N + col] : 0.0f;
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            acc = fmaf(As[threadIdx.y][i], Bs[i][threadIdx.x], acc);
+        }
+        __syncthreads();
+    }
+    if (row < M && col < N) C[row * N + col] = acc;
+}
+
+__global__ void add_inplace(float* dst, const float* src, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
+__global__ void gelu_fwd(const float* __restrict__ x, float* __restrict__ y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i];
+        float u = 0.7978845608f * (v + 0.044715f * v * v * v);
+        y[i] = 0.5f * v * (1.0f + tanhf(u));
+    }
+}
+
+__global__ void gelu_bwd(const float* __restrict__ x, const float* __restrict__ dy, float* __restrict__ dx, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i];
+        float v2 = v * v;
+        float u = 0.7978845608f * (v + 0.044715f * v2 * v);
+        float t = tanhf(u);
+        float sech2 = 1.0f - t * t;
+        float du = 0.7978845608f * (1.0f + 3.0f * 0.044715f * v2);
+        dx[i] = dy[i] * (0.5f * (1.0f + t) + 0.5f * v * sech2 * du);
+    }
+}
+
+__global__ void embed_fwd(
+    const unsigned int* __restrict__ idx,
+    const float* __restrict__ wte,
+    const float* __restrict__ wpe,
+    float* __restrict__ out,
+    int B, int T, int D
+) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = B * T * D;
+    if (tid < total) {
+        int c = tid % D;
+        int bt = tid / D;
+        int t = bt % T;
+        unsigned int tok = idx[bt];
+        out[tid] = wte[tok * D + c] + wpe[t * D + c];
+    }
+}
+
+__global__ void embed_bwd(
+    const unsigned int* __restrict__ idx,
+    const float* __restrict__ dx,
+    float* __restrict__ dwte,
+    float* __restrict__ dwpe,
+    int B, int T, int D
+) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = B * T * D;
+    if (tid < total) {
+        int c = tid % D;
+        int bt = tid / D;
+        int t = bt % T;
+        unsigned int tok = idx[bt];
+        float g = dx[tid];
+        atomicAdd(&dwte[tok * D + c], g);
+        atomicAdd(&dwpe[t * D + c], g);
+    }
+}
+
+__global__ void layernorm_fwd(
+    const float* __restrict__ x,
+    const float* __restrict__ g,
+    const float* __restrict__ b,
+    float* __restrict__ y,
+    float* __restrict__ xhat,
+    float* __restrict__ rstd,
+    int cols, float eps
+) {
+    int r = blockIdx.x;
+    int off = r * cols;
+    float sum = 0.0f;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) sum += x[off + j];
+    __shared__ float buf[128];
+    buf[threadIdx.x] = sum;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (threadIdx.x < s) buf[threadIdx.x] += buf[threadIdx.x + s];
+        __syncthreads();
+    }
+    float mean = buf[0] / (float)cols;
+    float vsum = 0.0f;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        float d = x[off + j] - mean;
+        vsum += d * d;
+    }
+    buf[threadIdx.x] = vsum;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (threadIdx.x < s) buf[threadIdx.x] += buf[threadIdx.x + s];
+        __syncthreads();
+    }
+    float rs = rsqrtf(buf[0] / (float)cols + eps);
+    if (threadIdx.x == 0) rstd[r] = rs;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        float xh = (x[off + j] - mean) * rs;
+        xhat[off + j] = xh;
+        y[off + j] = xh * g[j] + b[j];
+    }
+}
+
+__global__ void layernorm_bwd(
+    const float* __restrict__ dy,
+    const float* __restrict__ xhat,
+    const float* __restrict__ rstd,
+    const float* __restrict__ g,
+    float* __restrict__ dx,
+    float* __restrict__ dg,
+    float* __restrict__ db,
+    int cols
+) {
+    int r = blockIdx.x;
+    int off = r * cols;
+    float rs = rstd[r];
+    float s1 = 0.0f, s2 = 0.0f;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        float d = dy[off + j];
+        float xh = xhat[off + j];
+        atomicAdd(&dg[j], d * xh);
+        atomicAdd(&db[j], d);
+        float dyg = d * g[j];
+        s1 += dyg;
+        s2 += dyg * xh;
+    }
+    __shared__ float b1[128];
+    __shared__ float b2[128];
+    b1[threadIdx.x] = s1;
+    b2[threadIdx.x] = s2;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            b1[threadIdx.x] += b1[threadIdx.x + s];
+            b2[threadIdx.x] += b2[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    float m1 = b1[0] / (float)cols;
+    float m2 = b2[0] / (float)cols;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        dx[off + j] += (dy[off + j] * g[j] - m1 - xhat[off + j] * m2) * rs;
+    }
+}
+
+// One block per (batch, head, query_t): full fused Flash-style softmax attention.
+__global__ void causal_attn_fwd(
+    const float* __restrict__ qkv,
+    float* __restrict__ probs,
+    float* __restrict__ out,
+    int B, int T, int D, int H
+) {
+    int idx = blockIdx.x;
+    int t = idx % T;
+    int bh = idx / T;
+    int h = bh % H;
+    int b = bh / H;
+    int hd = D / H;
+    int d3 = 3 * D;
+    float scale = rsqrtf((float)hd);
+    int q_row = (b * T + t) * d3 + h * hd;
+    int p_row = bh * T * T + t * T;
+    int o_row = (b * T + t) * D + h * hd;
+
+    float max_s = -1e30f;
+    for (int s = threadIdx.x; s <= t; s += blockDim.x) {
+        int k_row = (b * T + s) * d3 + D + h * hd;
+        float dot = 0.0f;
+        for (int c = 0; c < hd; ++c) dot = fmaf(qkv[q_row + c], qkv[k_row + c], dot);
+        float sc = dot * scale;
+        probs[p_row + s] = sc;
+        if (sc > max_s) max_s = sc;
+    }
+    __shared__ float sm[128];
+    sm[threadIdx.x] = max_s;
+    __syncthreads();
+    for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+        if (threadIdx.x < off) {
+            if (sm[threadIdx.x + off] > sm[threadIdx.x]) sm[threadIdx.x] = sm[threadIdx.x + off];
+        }
+        __syncthreads();
+    }
+    float gm = sm[0];
+    float sum_e = 0.0f;
+    for (int s = threadIdx.x; s <= t; s += blockDim.x) {
+        float e = __expf(probs[p_row + s] - gm);
+        probs[p_row + s] = e;
+        sum_e += e;
+    }
+    sm[threadIdx.x] = sum_e;
+    __syncthreads();
+    for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+        if (threadIdx.x < off) sm[threadIdx.x] += sm[threadIdx.x + off];
+        __syncthreads();
+    }
+    float inv_e = 1.0f / sm[0];
+    for (int s = threadIdx.x; s <= t; s += blockDim.x) probs[p_row + s] *= inv_e;
+    for (int s = t + 1 + threadIdx.x; s < T; s += blockDim.x) probs[p_row + s] = 0.0f;
+    __syncthreads();
+
+    for (int c = threadIdx.x; c < hd; c += blockDim.x) {
+        float acc = 0.0f;
+        for (int s = 0; s <= t; ++s) {
+            int v_row = (b * T + s) * d3 + 2 * D + h * hd;
+            acc = fmaf(probs[p_row + s], qkv[v_row + c], acc);
+        }
+        out[o_row + c] = acc;
+    }
+}
+
+__global__ void causal_attn_bwd(
+    const float* __restrict__ qkv,
+    const float* __restrict__ probs,
+    const float* __restrict__ dout,
+    float* __restrict__ dqkv,
+    int B, int T, int D, int H
+) {
+    int idx = blockIdx.x;
+    int t = idx % T;
+    int bh = idx / T;
+    int h = bh % H;
+    int b = bh / H;
+    int hd = D / H;
+    int d3 = 3 * D;
+    float scale = rsqrtf((float)hd);
+    int q_row = (b * T + t) * d3 + h * hd;
+    int o_row = (b * T + t) * D + h * hd;
+    int p_row = bh * T * T + t * T;
+
+    float sum_pd = 0.0f;
+    for (int s = threadIdx.x; s <= t; s += blockDim.x) {
+        float p = probs[p_row + s];
+        int v_row = (b * T + s) * d3 + 2 * D + h * hd;
+        float dp = 0.0f;
+        for (int c = 0; c < hd; ++c) {
+            float d = dout[o_row + c];
+            dp = fmaf(d, qkv[v_row + c], dp);
+            atomicAdd(&dqkv[v_row + c], p * d);
+        }
+        sum_pd = fmaf(p, dp, sum_pd);
+    }
+    __shared__ float sm[128];
+    sm[threadIdx.x] = sum_pd;
+    __syncthreads();
+    for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+        if (threadIdx.x < off) sm[threadIdx.x] += sm[threadIdx.x + off];
+        __syncthreads();
+    }
+    float total_pd = sm[0];
+    for (int s = threadIdx.x; s <= t; s += blockDim.x) {
+        float p = probs[p_row + s];
+        int v_row = (b * T + s) * d3 + 2 * D + h * hd;
+        int k_row = (b * T + s) * d3 + D + h * hd;
+        float dp = 0.0f;
+        for (int c = 0; c < hd; ++c) dp = fmaf(dout[o_row + c], qkv[v_row + c], dp);
+        float dscore = p * (dp - total_pd) * scale;
+        for (int c = 0; c < hd; ++c) {
+            atomicAdd(&dqkv[q_row + c], dscore * qkv[k_row + c]);
+            atomicAdd(&dqkv[k_row + c], dscore * qkv[q_row + c]);
+        }
+    }
+}
+
+__global__ void cross_entropy_fwd_bwd(
+    const float* __restrict__ logits,
+    const unsigned int* __restrict__ targets,
+    float* __restrict__ dlogits,
+    float* __restrict__ losses,
+    int rows, int V
+) {
+    int r = blockIdx.x;
+    int off = r * V;
+    float mx = -1e30f;
+    for (int c = threadIdx.x; c < V; c += blockDim.x) {
+        float v = logits[off + c];
+        if (v > mx) mx = v;
+    }
+    __shared__ float sm[256];
+    sm[threadIdx.x] = mx;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            if (sm[threadIdx.x + s] > sm[threadIdx.x]) sm[threadIdx.x] = sm[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    float gmax = sm[0];
+    float se = 0.0f;
+    for (int c = threadIdx.x; c < V; c += blockDim.x) {
+        float e = __expf(logits[off + c] - gmax);
+        dlogits[off + c] = e;
+        se += e;
+    }
+    sm[threadIdx.x] = se;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (threadIdx.x < s) sm[threadIdx.x] += sm[threadIdx.x + s];
+        __syncthreads();
+    }
+    float sum_e = sm[0];
+    unsigned int tgt = targets[r];
+    if (threadIdx.x == 0) {
+        losses[r] = -((logits[off + tgt] - gmax) - logf(sum_e));
+    }
+    float inv_s = 1.0f / sum_e;
+    float inv_r = 1.0f / (float)rows;
+    for (int c = threadIdx.x; c < V; c += blockDim.x) {
+        float p = dlogits[off + c] * inv_s;
+        float y = (c == (int)tgt) ? 1.0f : 0.0f;
+        dlogits[off + c] = (p - y) * inv_r;
+    }
+}
+
+__global__ void adamw_step(
+    float* __restrict__ param,
+    const float* __restrict__ grad,
+    float* __restrict__ m,
+    float* __restrict__ v,
+    int n,
+    float lr, float beta1, float beta2,
+    float eps, float wd, float bc1, float bc2
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = grad[i];
+        float mi = beta1 * m[i] + (1.0f - beta1) * g;
+        float vi = beta2 * v[i] + (1.0f - beta2) * g * g;
+        m[i] = mi;
+        v[i] = vi;
+        float mh = mi / bc1;
+        float vh = vi / bc2;
+        param[i] = param[i] * (1.0f - lr * wd) - lr * mh / (sqrtf(vh) + eps);
+    }
+}
+
+} // extern "C"
+"#
+}
+
+pub linear struct MlKernels {
+    priv module: GpuModule,
+    pub matmul_tiled: GpuKernel,
+    pub add_inplace: GpuKernel,
+    pub gelu_fwd: GpuKernel,
+    pub gelu_bwd: GpuKernel,
+    pub embed_fwd: GpuKernel,
+    pub embed_bwd: GpuKernel,
+    pub layernorm_fwd: GpuKernel,
+    pub layernorm_bwd: GpuKernel,
+    pub causal_attn_fwd: GpuKernel,
+    pub causal_attn_bwd: GpuKernel,
+    pub cross_entropy_fwd_bwd: GpuKernel,
+    pub adamw_step: GpuKernel,
+}
+
+pub fn MlKernels.compile(ctx: GpuContext) -> MlKernels needs { CudaFfi } fails { CudaError } {
+    let module = GpuModule.compile_cuda(ctx, ml_kernels_cuda_src(), "blood_ml_kernels.cu")?
+    try {
+        let matmul_tiled = module.get_fn("matmul_tiled")?
+        let add_inplace = module.get_fn("add_inplace")?
+        let gelu_fwd = module.get_fn("gelu_fwd")?
+        let gelu_bwd = module.get_fn("gelu_bwd")?
+        let embed_fwd = module.get_fn("embed_fwd")?
+        let embed_bwd = module.get_fn("embed_bwd")?
+        let layernorm_fwd = module.get_fn("layernorm_fwd")?
+        let layernorm_bwd = module.get_fn("layernorm_bwd")?
+        let causal_attn_fwd = module.get_fn("causal_attn_fwd")?
+        let causal_attn_bwd = module.get_fn("causal_attn_bwd")?
+        let cross_entropy_fwd_bwd = module.get_fn("cross_entropy_fwd_bwd")?
+        let adamw_step = module.get_fn("adamw_step")?
+        MlKernels {
+            module,
+            matmul_tiled,
+            add_inplace,
+            gelu_fwd,
+            gelu_bwd,
+            embed_fwd,
+            embed_bwd,
+            layernorm_fwd,
+            layernorm_bwd,
+            causal_attn_fwd,
+            causal_attn_bwd,
+            cross_entropy_fwd_bwd,
+            adamw_step,
+        }
+    } catch {
+        e => {
+            module.unload()
+            fail e
+        }
+    }
+}
+
+pub fn MlKernels.unload(move k: MlKernels) needs { CudaFfi } {
+    let MlKernels { module, .. } = k
+    module.unload()
+}
+
+pub fn launch_matmul_tiled(
+    k: MlKernels,
+    a: GpuBuf,
+    b: GpuBuf,
+    mut c: GpuBuf,
+    m: i32,
+    k_dim: i32,
+    n: i32,
+) needs { CudaFfi } fails { CudaError } {
+    let _ = c.len
+    let args = KernelArgs.new()
+    args.push_buf(a)
+    args.push_buf(b)
+    args.push_buf(c)
+    args.push_i32(m)
+    args.push_i32(k_dim)
+    args.push_i32(n)
+    let gx = ((n + 15i32) / 16i32).to_u32()
+    let gy = ((m + 15i32) / 16i32).to_u32()
+    launch(k.matmul_tiled, gx, gy, 1u32, 16u32, 16u32, 1u32, 0u32, args)?
+}

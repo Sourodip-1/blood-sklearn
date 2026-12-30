@@ -1,0 +1,3 @@
+Workspace {
+    members: ["sklearn", "cuda", "gpu_sklearn", "examples"]
+}

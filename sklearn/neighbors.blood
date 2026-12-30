@@ -1,0 +1,404 @@
+namespace sklearn
+
+// Helper: insert (dist2, label_or_idx) into fixed-size max-heap (sorted descending at slot 0 = worst)
+priv fn topk_insert(mut best_d: [f64], mut best_i: [u64], k: u64, d2: f64, idx: u64) {
+    if d2 >= best_d[k - 1u64] {
+        return
+    }
+    let pos = k - 1u64
+    while pos > 0u64 && d2 < best_d[pos - 1u64] {
+        best_d[pos] = best_d[pos - 1u64]
+        best_i[pos] = best_i[pos - 1u64]
+        pos = pos - 1u64
+    }
+    best_d[pos] = d2
+    best_i[pos] = idx
+}
+
+// ============================================================================
+// KNeighborsClassifier (parallel SIMD exact brute-force!)
+// ============================================================================
+pub struct KNeighborsClassifier {
+    pub k: u64,
+    pub distance_weighted: bool,
+    pub x_train: Matrix,
+    pub y_train: Vec<u64>,
+    pub n_classes: u64,
+}
+
+pub fn KNeighborsClassifier.new(k: u64, distance_weighted: bool) -> KNeighborsClassifier {
+    KNeighborsClassifier {
+        k, distance_weighted,
+        x_train: Matrix.zeros(0u64, 0u64),
+        y_train: Vec.new<u64>(),
+        n_classes: 0u64,
+    }
+}
+
+pub fn KNeighborsClassifier.fit(mut est: KNeighborsClassifier, x: Matrix, y: [u64]) {
+    est.x_train = Matrix.clone_mat(x)
+    est.y_train = y.to_vec()
+    est.n_classes = num_classes(y)
+}
+
+pub fn KNeighborsClassifier.predict(est: KNeighborsClassifier, x: Matrix) -> Vec<u64> needs { std.tasks.Tasks } {
+    let m = x.rows
+    let n = est.x_train.rows
+    let d = x.cols
+    let k = std.num.min(est.k, n)
+    let nc = est.n_classes
+    let preds: Vec<u64> = Vec.filled<u64>(m, 0u64)
+    let w = std.num.max(1u64, std.tasks.Tasks.width())
+    let chunk_sz = (m + w - 1u64) / w
+    let qv = x.view()
+    let tv = est.x_train.view()
+    let yv = est.y_train.view_of()
+    let dist_w = est.distance_weighted
+
+    std.tasks.par_for_chunks_mut(mut preds.items.slice_mut(0u64, m), chunk_sz) { idx, mut chunk =>
+        let r0 = idx * chunk_sz
+        let best_d: Vec<f64> = Vec.filled<f64>(k, std.f64.INFINITY)
+        let best_i: Vec<u64> = Vec.filled<u64>(k, 0u64)
+        let votes: Vec<f64> = Vec.filled<f64>(nc, 0.0f64)
+        for ii in 0u64..chunk.len() {
+            let q_off = (r0 + ii) * d
+            let q_row = qv[q_off..(q_off + d)]
+            for j in 0u64..k { best_d[j] = std.f64.INFINITY }
+            for tr in 0u64..n {
+                let t_off = tr * d
+                let d2 = sq_dist_f64(q_row, tv[t_off..(t_off + d)])
+                topk_insert(mut best_d.items.slice_mut(0u64, k), mut best_i.items.slice_mut(0u64, k), k, d2, tr)
+            }
+            zero_f64(mut votes.items.slice_mut(0u64, nc))
+            for j in 0u64..k {
+                let lbl = yv[best_i[j]]
+                let wt = if dist_w {
+                    1.0f64 / std.f64.max(std.f64.sqrt(best_d[j]), 1e-12f64)
+                } else {
+                    1.0f64
+                }
+                votes[lbl] = votes[lbl] + wt
+            }
+            chunk[ii] = argmax_f64(votes.view_of())
+        }
+    }
+    preds
+}
+
+// ============================================================================
+// KNeighborsRegressor (parallel SIMD exact!)
+// ============================================================================
+pub struct KNeighborsRegressor {
+    pub k: u64,
+    pub distance_weighted: bool,
+    pub x_train: Matrix,
+    pub y_train: Vec<f64>,
+}
+
+pub fn KNeighborsRegressor.new(k: u64, distance_weighted: bool) -> KNeighborsRegressor {
+    KNeighborsRegressor {
+        k, distance_weighted,
+        x_train: Matrix.zeros(0u64, 0u64),
+        y_train: Vec.new<f64>(),
+    }
+}
+
+pub fn KNeighborsRegressor.fit(mut est: KNeighborsRegressor, x: Matrix, y: [f64]) {
+    est.x_train = Matrix.clone_mat(x)
+    est.y_train = y.to_vec()
+}
+
+pub fn KNeighborsRegressor.predict(est: KNeighborsRegressor, x: Matrix) -> Vec<f64> needs { std.tasks.Tasks } {
+    let m = x.rows
+    let n = est.x_train.rows
+    let d = x.cols
+    let k = std.num.min(est.k, n)
+    let preds: Vec<f64> = Vec.filled<f64>(m, 0.0f64)
+    let w = std.num.max(1u64, std.tasks.Tasks.width())
+    let chunk_sz = (m + w - 1u64) / w
+    let qv = x.view()
+    let tv = est.x_train.view()
+    let yv = est.y_train.view_of()
+    let dist_w = est.distance_weighted
+
+    std.tasks.par_for_chunks_mut(mut preds.items.slice_mut(0u64, m), chunk_sz) { idx, mut chunk =>
+        let r0 = idx * chunk_sz
+        let best_d: Vec<f64> = Vec.filled<f64>(k, std.f64.INFINITY)
+        let best_i: Vec<u64> = Vec.filled<u64>(k, 0u64)
+        for ii in 0u64..chunk.len() {
+            let q_off = (r0 + ii) * d
+            let q_row = qv[q_off..(q_off + d)]
+            for j in 0u64..k { best_d[j] = std.f64.INFINITY }
+            for tr in 0u64..n {
+                let t_off = tr * d
+                let d2 = sq_dist_f64(q_row, tv[t_off..(t_off + d)])
+                topk_insert(mut best_d.items.slice_mut(0u64, k), mut best_i.items.slice_mut(0u64, k), k, d2, tr)
+            }
+            let num: f64 = 0.0f64
+            let den: f64 = 0.0f64
+            for j in 0u64..k {
+                let wt = if dist_w {
+                    1.0f64 / std.f64.max(std.f64.sqrt(best_d[j]), 1e-12f64)
+                } else {
+                    1.0f64
+                }
+                num = num + wt * yv[best_i[j]]
+                den = den + wt
+            }
+            chunk[ii] = num / den
+        }
+    }
+    preds
+}
+
+// ============================================================================
+// NearestCentroid
+// ============================================================================
+pub struct NearestCentroid {
+    pub centroids: Matrix,
+    pub n_classes: u64,
+}
+
+pub fn NearestCentroid.new() -> NearestCentroid {
+    NearestCentroid { centroids: Matrix.zeros(0u64, 0u64), n_classes: 0u64 }
+}
+
+pub fn NearestCentroid.fit(mut est: NearestCentroid, x: Matrix, y: [u64]) {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    let c = Matrix.zeros(nc, d)
+    let cnts: Vec<u64> = Vec.filled<u64>(nc, 0u64)
+    for r in 0u64..n {
+        let k = y[r]
+        cnts[k] = cnts[k] + 1u64
+        axpy_f64(1.0f64, x.row(r), mut c.row_mut(k))
+    }
+    for k in 0u64..nc {
+        if cnts[k] > 0u64 {
+            scal_f64(1.0f64 / cnts[k].to_f64(), mut c.row_mut(k))
+        }
+    }
+    est.centroids = c
+    est.n_classes = nc
+}
+
+pub fn NearestCentroid.predict(est: NearestCentroid, x: Matrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for r in 0u64..x.rows {
+        let row = x.row(r)
+        let best_k: u64 = 0u64
+        let best_d = std.f64.INFINITY
+        for k in 0u64..est.n_classes {
+            let d2 = sq_dist_f64(row, est.centroids.row(k))
+            if d2 < best_d { best_d = d2; best_k = k }
+        }
+        out.push(best_k)
+    }
+    out
+}
+
+// ============================================================================
+// RadiusNeighborsClassifier
+// ============================================================================
+pub struct RadiusNeighborsClassifier {
+    pub radius: f64,
+    pub x_train: Matrix,
+    pub y_train: Vec<u64>,
+    pub n_classes: u64,
+}
+
+pub fn RadiusNeighborsClassifier.new(radius: f64) -> RadiusNeighborsClassifier {
+    RadiusNeighborsClassifier {
+        radius, x_train: Matrix.zeros(0u64, 0u64), y_train: Vec.new<u64>(), n_classes: 0u64,
+    }
+}
+
+pub fn RadiusNeighborsClassifier.fit(mut est: RadiusNeighborsClassifier, x: Matrix, y: [u64]) {
+    est.x_train = Matrix.clone_mat(x)
+    est.y_train = y.to_vec()
+    est.n_classes = num_classes(y)
+}
+
+pub fn RadiusNeighborsClassifier.predict(est: RadiusNeighborsClassifier, x: Matrix) -> Vec<u64> {
+    let r2 = est.radius * est.radius
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    let votes: Vec<u64> = Vec.filled<u64>(est.n_classes, 0u64)
+    for i in 0u64..x.rows {
+        let row = x.row(i)
+        zero_u64(mut votes.items.slice_mut(0u64, est.n_classes))
+        let found = false
+        let fallback_d = std.f64.INFINITY
+        let fallback_y: u64 = 0u64
+        for j in 0u64..est.x_train.rows {
+            let d2 = sq_dist_f64(row, est.x_train.row(j))
+            if d2 <= r2 {
+                votes[est.y_train[j]] = votes[est.y_train[j]] + 1u64
+                found = true
+            }
+            if d2 < fallback_d {
+                fallback_d = d2
+                fallback_y = est.y_train[j]
+            }
+        }
+        out.push(if found { argmax_u64(votes.view_of()) } else { fallback_y })
+    }
+    out
+}
+
+// ============================================================================
+// KernelDensity (Gaussian KDE log-density)
+// ============================================================================
+pub struct KernelDensity {
+    pub bandwidth: f64,
+    pub x_train: Matrix,
+}
+
+pub fn KernelDensity.new(bandwidth: f64) -> KernelDensity {
+    KernelDensity { bandwidth, x_train: Matrix.zeros(0u64, 0u64) }
+}
+
+pub fn KernelDensity.fit(mut est: KernelDensity, x: Matrix) {
+    est.x_train = Matrix.clone_mat(x)
+}
+
+pub fn KernelDensity.score_samples(est: KernelDensity, x: Matrix) -> Vec<f64> {
+    let n = est.x_train.rows
+    let d = est.x_train.cols
+    let inv_2h2 = 0.5f64 / (est.bandwidth * est.bandwidth)
+    let log_norm = -0.5f64 * d.to_f64() * std.f64.ln(std.f64.TAU) - d.to_f64() * std.f64.ln(est.bandwidth) - std.f64.ln(n.to_f64())
+    let out: Vec<f64> = Vec.with_capacity<f64>(x.rows)
+    let exps: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    for i in 0u64..x.rows {
+        let row = x.row(i)
+        for j in 0u64..n {
+            exps[j] = -sq_dist_f64(row, est.x_train.row(j)) * inv_2h2
+        }
+        out.push(log_norm + log_sum_exp(exps.view_of()))
+    }
+    out
+}
+
+// ============================================================================
+// LocalOutlierFactor (LOF anomaly detection)
+// ============================================================================
+pub struct LocalOutlierFactor {
+    pub n_neighbors: u64,
+    pub negative_outlier_factor: Vec<f64>,
+}
+
+pub fn LocalOutlierFactor.fit_predict_scores(x: Matrix, n_neighbors: u64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let n = x.rows
+    let k = std.num.min(n_neighbors, n - 1u64)
+    let dist2 = pairwise_sq_dist_par_f64(x, x)
+    let knn_idx: Vec<u64> = Vec.filled<u64>(n * k, 0u64)
+    let k_dist: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let best_d: Vec<f64> = Vec.filled<f64>(k, std.f64.INFINITY)
+    let best_i: Vec<u64> = Vec.filled<u64>(k, 0u64)
+
+    for i in 0u64..n {
+        for t in 0u64..k { best_d[t] = std.f64.INFINITY }
+        let row_off = i * n
+        for j in 0u64..n {
+            if j == i { continue }
+            topk_insert(mut best_d.items.slice_mut(0u64, k), mut best_i.items.slice_mut(0u64, k), k, dist2.data[row_off + j], j)
+        }
+        k_dist[i] = std.f64.sqrt(std.f64.max(best_d[k - 1u64], 0.0f64))
+        for t in 0u64..k { knn_idx[i * k + t] = best_i[t] }
+    }
+    // Local reachability density
+    let lrd: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    for i in 0u64..n {
+        let sum_rd: f64 = 0.0f64
+        for t in 0u64..k {
+            let nb = knn_idx[i * k + t]
+            let d = std.f64.sqrt(std.f64.max(dist2.data[i * n + nb], 0.0f64))
+            sum_rd = sum_rd + std.f64.max(k_dist[nb], d)
+        }
+        lrd[i] = k.to_f64() / std.f64.max(sum_rd, 1e-12f64)
+    }
+    let lof: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    for i in 0u64..n {
+        let sum_r: f64 = 0.0f64
+        for t in 0u64..k {
+            let nb = knn_idx[i * k + t]
+            sum_r = sum_r + lrd[nb]
+        }
+        lof[i] = (sum_r / k.to_f64()) / std.f64.max(lrd[i], 1e-12f64)
+    }
+    lof
+}
+
+// ============================================================================
+// KDTree (simple median-split balanced KD-tree for low-D NN queries!)
+// ============================================================================
+@derive(Copy)
+struct KdNode {
+    point_idx: u64,
+    split_dim: u64,
+    left: i64,
+    right: i64,
+}
+
+pub struct KDTree {
+    priv x_data: Matrix,
+    priv nodes: Vec<KdNode>,
+    priv root: i64,
+}
+
+priv fn build_kdtree(
+    x: Matrix, mut indices: [u64], depth: u64, mut nodes: Vec<KdNode>,
+) -> i64 {
+    let n = indices.len()
+    if n == 0u64 { return -1i64 }
+    let d = x.cols
+    let dim = depth % d
+    // Sort indices by coordinate `dim` using insertion/quicksort helper
+    let vals: Vec<f64> = Vec.with_capacity<f64>(x.rows)
+    for i in 0u64..x.rows { vals.push(x.data[i * d + dim]) }
+    sort_idx_by_f64(vals.view_of(), mut indices)
+    let mid = n / 2u64
+    let node_id = nodes.len().to_i64()
+    let pt_idx = indices[mid]
+    nodes.push(KdNode { point_idx: pt_idx, split_dim: dim, left: -1i64, right: -1i64 })
+    let l_id = build_kdtree(x, mut indices[0u64..mid], depth + 1u64, mut nodes)
+    let r_id = build_kdtree(x, mut indices[(mid + 1u64)..n], depth + 1u64, mut nodes)
+    nodes[node_id.to_u64()] = KdNode { point_idx: pt_idx, split_dim: dim, left: l_id, right: r_id }
+    node_id
+}
+
+pub fn KDTree.build(x: Matrix) -> KDTree {
+    let n = x.rows
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    let nodes: Vec<KdNode> = Vec.with_capacity<KdNode>(n)
+    let root = build_kdtree(x, mut idx.items.slice_mut(0u64, n), 0u64, mut nodes)
+    KDTree { x_data: Matrix.clone_mat(x), nodes, root }
+}
+
+pub fn KDTree.query_one(est: KDTree, q: [f64]) -> (u64, f64) {
+    let best_idx: u64 = 0u64
+    let best_d2: f64 = std.f64.INFINITY
+    let stack: Vec<i64> = Vec.with_capacity<i64>(64u64)
+    if est.root >= 0i64 { stack.push(est.root) }
+    while !stack.is_empty() {
+        let nid = stack.pop() catch { _ => -1i64 }
+        if nid < 0i64 { continue }
+        let node = est.nodes[nid.to_u64()]
+        let pt = est.x_data.row(node.point_idx)
+        let d2 = sq_dist_f64(q, pt)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_idx = node.point_idx
+        }
+        let diff = q[node.split_dim] - pt[node.split_dim]
+        let (near, far) = if diff <= 0.0f64 { (node.left, node.right) } else { (node.right, node.left) }
+        if far >= 0i64 && diff * diff < best_d2 {
+            stack.push(far)
+        }
+        if near >= 0i64 {
+            stack.push(near)
+        }
+    }
+    (best_idx, std.f64.sqrt(best_d2))
+}

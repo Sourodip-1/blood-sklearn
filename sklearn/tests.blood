@@ -1,0 +1,182 @@
+namespace sklearn
+
+test "preprocessing scalers and encoders" {
+    let x = Matrix.from_vec(4u64, 2u64, [1.0f64, 10.0f64, 2.0f64, 20.0f64, 3.0f64, 30.0f64, 4.0f64, 40.0f64])
+    let sc = StandardScaler.new()
+    let xs = sc.fit_transform(x)
+    let inv = sc.inverse_transform(xs)
+    assert std.f64.abs(inv.get(2u64, 1u64) - 30.0f64) < 1e-9f64
+
+    let mm = MinMaxScaler.new(0.0f64, 1.0f64)
+    let xm = mm.fit_transform(x)
+    assert std.f64.abs(xm.get(0u64, 0u64)) < 1e-9f64
+    assert std.f64.abs(xm.get(3u64, 1u64) - 1.0f64) < 1e-9f64
+
+    let rs = RobustScaler.new()
+    let xr = rs.fit_transform(x)
+    assert std.f64.abs(xr.get(1u64, 0u64) + 0.333333333333f64) < 1e-4f64
+
+    let poly = PolynomialFeatures.new(2u64, false, true)
+    let xp = poly.fit_transform(x)
+    assert xp.cols == 6u64 // 1, x0, x1, x0^2, x0*x1, x1^2
+
+    let imp = SimpleImputer.new(.Mean, 0.0f64)
+    let x_nan = Matrix.from_vec(3u64, 1u64, [2.0f64, std.f64.NAN, 4.0f64])
+    let xi = imp.fit_transform(x_nan)
+    assert std.f64.abs(xi.get(1u64, 0u64) - 3.0f64) < 1e-9f64
+
+    let docs: Vec<str> = ["machine learning in blood", "fast blood compiler", "machine learning compiler"]
+    let vec = TfidfVectorizer.new(true, 10u64)
+    let tf = vec.fit_transform(docs.view_of())
+    assert tf.rows == 3u64 && tf.cols >= 3u64
+}
+
+test "linear models: ridge, lasso, logreg, huber, bayesian, omp" {
+    provide { std.tasks.PoolTasks } {
+        let (x, y, true_w) = make_regression(300u64, 8u64, 5u64, 0.2f64, 7u64)
+        let r = Ridge.new(0.1f64, true)
+        r.fit(x, y.view_of()) catch { _ => assert false }
+        let preds = r.predict(x)
+        assert r2_score(y.view_of(), preds.view_of()) > 0.99f64
+        assert std.f64.abs(r.coef[0u64] - true_w[0u64]) < 0.5f64
+
+        let rcv = RidgeCV.fit(x, y.view_of(), [0.01f64, 0.1f64, 1.0f64, 10.0f64]) catch { _ => assert false }
+        assert rcv.best_alpha >= 0.01f64
+
+        let lasso = Lasso.new(0.1f64, 500u64, 1e-5f64)
+        lasso.fit(x, y.view_of())
+        assert r2_score(y.view_of(), lasso.predict(x).view_of()) > 0.99f64
+
+        let br = BayesianRidge.new(50u64)
+        br.fit(x, y.view_of()) catch { _ => assert false }
+        assert r2_score(y.view_of(), br.predict(x).view_of()) > 0.99f64
+
+        let omp = OrthogonalMatchingPursuit.new(5u64)
+        omp.fit(x, y.view_of()) catch { _ => assert false }
+        assert r2_score(y.view_of(), omp.predict(x).view_of()) > 0.99f64
+
+        let hr = HuberRegressor.new(1.35f64, 0.1f64, 25u64)
+        hr.fit(x, y.view_of()) catch { _ => assert false }
+        assert r2_score(y.view_of(), hr.predict(x).view_of()) > 0.99f64
+
+        let (xc, yc) = make_classification(400u64, 10u64, 6u64, 3u64, 2.5f64, 11u64)
+        let sc = StandardScaler.new()
+        let xcs = sc.fit_transform(xc)
+        let lr = LogisticRegression.new(1.0f64, 200u64, 1e-4f64)
+        lr.fit(xcs, yc.view_of())
+        let acc = accuracy_score(yc.view_of(), lr.predict(xcs).view_of())
+        assert acc > 0.90f64
+
+        let rc = RidgeClassifier.new(1.0f64)
+        rc.fit(xcs, yc.view_of()) catch { _ => assert false }
+        assert accuracy_score(yc.view_of(), rc.predict(xcs).view_of()) > 0.85f64
+
+        let sgd = SGDClassifier.new(.LogLoss, 1e-3f64, 20u64, 0.1f64, 3u64)
+        sgd.fit(xcs, yc.view_of())
+        assert accuracy_score(yc.view_of(), sgd.predict(xcs).view_of()) > 0.80f64
+    }
+}
+
+test "trees, random forest, extra trees, histgbt, adaboost, isolation forest" {
+    provide { std.tasks.PoolTasks } {
+        let (x, y) = make_classification(500u64, 10u64, 6u64, 3u64, 2.2f64, 13u64)
+        let (xtr, xte, ytr, yte) = train_test_split_cls(x, y.view_of(), 0.25f64, 1u64)
+
+        let dt = DecisionTreeClassifier.new(.Gini, 10u64, 2u64, 1u64, 0u64, 1u64)
+        dt.fit(xtr, ytr.view_of())
+        assert accuracy_score(yte.view_of(), dt.predict(xte).view_of()) > 0.70f64
+
+        let rf = RandomForestClassifier.new(30u64, 12u64, 42u64)
+        rf.fit(xtr, ytr.view_of())
+        assert accuracy_score(yte.view_of(), rf.predict(xte).view_of()) > 0.85f64
+
+        let et = RandomForestClassifier.new(30u64, 12u64, 42u64)
+        et.extra_trees = true
+        et.fit(xtr, ytr.view_of())
+        assert accuracy_score(yte.view_of(), et.predict(xte).view_of()) > 0.85f64
+
+        let hgb = HistGradientBoostingClassifier.new(50u64, 0.1f64, 5u64, 15u64)
+        hgb.min_samples_leaf = 5u64
+        hgb.fit(xtr, ytr.view_of())
+        assert accuracy_score(yte.view_of(), hgb.predict(xte).view_of()) > 0.85f64
+
+        let ada = AdaBoostClassifier.new(25u64, 0.8f64)
+        ada.fit(xtr, ytr.view_of(), 5u64)
+        assert accuracy_score(yte.view_of(), ada.predict(xte).view_of()) > 0.70f64
+
+        let (xr, yr, _) = make_regression(400u64, 8u64, 5u64, 1.0f64, 19u64)
+        let hgbr = HistGradientBoostingRegressor.new(80u64, 0.1f64, 5u64, 15u64)
+        hgbr.min_samples_leaf = 5u64
+        hgbr.fit(xr, yr.view_of())
+        assert r2_score(yr.view_of(), hgbr.predict(xr).view_of()) > 0.85f64
+
+        let iso = IsolationForest.new(40u64, 128u64, 9u64)
+        iso.fit(x)
+        let scs = iso.anomaly_scores(x)
+        assert scs.len() == x.rows
+    }
+}
+
+test "clustering, gmm, neighbors, naive bayes, svm, kernel, decomp, gp, mlp" {
+    provide { std.tasks.PoolTasks } {
+        let (xb, yb, _) = make_blobs(300u64, 4u64, 3u64, 0.5f64, 21u64)
+        let km = KMeans.new(3u64, 50u64, 5u64, 1u64)
+        km.fit(xb)
+        assert adjusted_rand_score(yb.view_of(), km.labels.view_of()) > 0.98f64
+
+        let gmm = GaussianMixture.new(3u64, .Full, 50u64, 1u64)
+        gmm.fit(xb) catch { _ => assert false }
+        let gpred = gmm.predict(xb) catch { _ => assert false }
+        assert adjusted_rand_score(yb.view_of(), gpred.view_of()) > 0.98f64
+
+        let db = dbscan_fit_predict(xb.slice_rows(0u64, 150u64), 2.5f64, 5u64)
+        assert db.len() == 150u64
+
+        let agg = agglomerative_fit_predict(xb.slice_rows(0u64, 60u64), 3u64, .Ward)
+        assert adjusted_rand_score(yb.view_of()[0u64..60u64], agg.view_of()) > 0.90f64
+
+        let gnb = GaussianNB.new(1e-9f64)
+        gnb.fit(xb, yb.view_of())
+        assert accuracy_score(yb.view_of(), gnb.predict(xb).view_of()) > 0.98f64
+
+        let knn = KNeighborsClassifier.new(5u64, true)
+        knn.fit(xb, yb.view_of())
+        assert accuracy_score(yb.view_of(), knn.predict(xb).view_of()) > 0.98f64
+
+        let kd = KDTree.build(xb)
+        let (nn_i, nn_d) = kd.query_one(xb.row(10u64))
+        assert nn_i == 10u64 && nn_d < 1e-9f64
+
+        let (xm, ym) = make_moons(160u64, 0.08f64, 3u64)
+        let svc = SVC.new(5.0f64, .Rbf, 2.0f64)
+        svc.fit(xm, ym.view_of())
+        assert accuracy_score(ym.view_of(), svc.predict(xm).view_of()) > 0.95f64
+
+        let pca = PCA.new(2u64)
+        let zp = pca.fit_transform(xb, 42u64)
+        assert zp.cols == 2u64 && pca.explained_variance_ratio[0u64] > 0.2f64
+
+        let lda = LinearDiscriminantAnalysis.new(0.01f64)
+        lda.fit(xb, yb.view_of()) catch { _ => assert false }
+        assert accuracy_score(yb.view_of(), lda.predict(xb).view_of()) > 0.98f64
+
+        let qda = QuadraticDiscriminantAnalysis.new(0.01f64)
+        qda.fit(xb, yb.view_of()) catch { _ => assert false }
+        assert accuracy_score(yb.view_of(), qda.predict(xb).view_of()) > 0.98f64
+
+        let gpr = GaussianProcessRegressor.new(1.0f64, 0.01f64)
+        let x1 = Matrix.from_vec(6u64, 1u64, [0.0f64, 0.5f64, 1.0f64, 1.5f64, 2.0f64, 2.5f64])
+        let y1: Vec<f64> = [0.0f64, 0.479f64, 0.841f64, 0.997f64, 0.909f64, 0.598f64]
+        gpr.fit(x1, y1.view_of()) catch { _ => assert false }
+        let (mu, stds) = gpr.predict(x1)
+        assert std.f64.abs(mu[2u64] - 0.841f64) < 0.05f64 && stds[2u64] < 0.2f64
+
+        let mlp = MLPClassifier.new(32u64, 32u64, 40u64, 0.02f32, 42u64)
+        mlp.fit(xb, yb.view_of())
+        assert accuracy_score(yb.view_of(), mlp.predict(xb).view_of()) > 0.95f64
+
+        let pipe = ScalerPcaLogReg.new(3u64, 1.0f64, 100u64)
+        pipe.fit(xb, yb.view_of())
+        assert accuracy_score(yb.view_of(), pipe.predict(xb).view_of()) > 0.98f64
+    }
+}

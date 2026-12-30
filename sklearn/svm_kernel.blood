@@ -1,0 +1,522 @@
+namespace sklearn
+
+// ============================================================================
+// Kernels
+// ============================================================================
+@derive(Copy)
+pub enum KernelType {
+    Linear,
+    Rbf,
+    Poly,
+    Sigmoid,
+}
+
+pub fn kernel_eval(a: [f64], b: [f64], ktype: KernelType, gamma: f64, degree: u64, coef0: f64) -> f64 {
+    match ktype {
+        .Linear => dot_f64(a, b),
+        .Rbf => std.f64.exp(-gamma * sq_dist_f64(a, b)),
+        .Poly => pow_f64(gamma * dot_f64(a, b) + coef0, degree),
+        .Sigmoid => std.f64.tanh(gamma * dot_f64(a, b) + coef0),
+    }
+}
+
+pub fn kernel_matrix_par(
+    a: Matrix, b: Matrix, ktype: KernelType, gamma: f64, degree: u64, coef0: f64,
+) -> Matrix needs { std.tasks.Tasks } {
+    let m = a.rows
+    let n = b.rows
+    let d = a.cols
+    let out = Matrix.zeros(m, n)
+    let w = std.num.max(1u64, std.tasks.Tasks.width())
+    let rows_per = (m + w - 1u64) / w
+    let av = a.view()
+    let bv = b.view()
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(), rows_per * n) { idx, mut chunk =>
+        let r0 = idx * rows_per
+        let r_cnt = chunk.len() / n
+        for ii in 0u64..r_cnt {
+            let a_off = (r0 + ii) * d
+            let ra = av[a_off..(a_off + d)]
+            let c_off = ii * n
+            for j in 0u64..n {
+                let b_off = j * d
+                chunk[c_off + j] = kernel_eval(ra, bv[b_off..(b_off + d)], ktype, gamma, degree, coef0)
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Binary SVM via SMO (with precomputed kernel matrix for fast O(1) lookups!)
+// ============================================================================
+pub struct BinarySvm {
+    pub alphas: Vec<f64>,
+    pub bias: f64,
+    pub sv_x: Matrix,
+    pub sv_y: Vec<f64>,
+    pub ktype: KernelType,
+    pub gamma: f64,
+    pub degree: u64,
+    pub coef0: f64,
+    pub pos_cls: u64,
+    pub neg_cls: u64,
+}
+
+priv fn train_binary_smo(
+    x: Matrix, y_bin: [f64], c_reg: f64, ktype: KernelType, gamma: f64, degree: u64, coef0: f64,
+    tol: f64, max_passes: u64, seed: u64, pos_cls: u64, neg_cls: u64,
+) -> BinarySvm needs { std.tasks.Tasks } {
+    let n = x.rows
+    let kmat = kernel_matrix_par(x, x, ktype, gamma, degree, coef0)
+    let alphas: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let b: f64 = 0.0f64
+    let errors: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    for i in 0u64..n { errors[i] = -y_bin[i] }
+    let rng = std.rand.seeded(seed)
+    let passes: u64 = 0u64
+    let total_iters: u64 = 0u64
+    let max_total = max_passes * 40u64
+
+    while passes < max_passes && total_iters < max_total {
+        total_iters = total_iters + 1u64
+        let changed: u64 = 0u64
+        for i in 0u64..n {
+            let yi = y_bin[i]
+            let ai = alphas[i]
+            let ei = errors[i]
+            let r_i = ei * yi
+            if (r_i < -tol && ai < c_reg) || (r_i > tol && ai > 0.0f64) {
+                // Pick j maximizing |Ei - Ej| (with random tie-break fallback)
+                let j = rng.below(n)
+                if j == i { j = (i + 1u64) % n }
+                let best_diff: f64 = -1.0f64
+                for cand in 0u64..n {
+                    if cand == i { continue }
+                    if alphas[cand] > 0.0f64 && alphas[cand] < c_reg {
+                        let diff = std.f64.abs(ei - errors[cand])
+                        if diff > best_diff {
+                            best_diff = diff
+                            j = cand
+                        }
+                    }
+                }
+                let yj = y_bin[j]
+                let aj = alphas[j]
+                let ej = errors[j]
+                let lo: f64 = 0.0f64
+                let hi: f64 = c_reg
+                if yi != yj {
+                    lo = std.f64.max(0.0f64, aj - ai)
+                    hi = std.f64.min(c_reg, c_reg + aj - ai)
+                } else {
+                    lo = std.f64.max(0.0f64, ai + aj - c_reg)
+                    hi = std.f64.min(c_reg, ai + aj)
+                }
+                if lo == hi { continue }
+                let kii = kmat.data[i * n + i]
+                let kjj = kmat.data[j * n + j]
+                let kij = kmat.data[i * n + j]
+                let eta = 2.0f64 * kij - kii - kjj
+                if eta >= 0.0f64 { continue }
+                let aj_new = std.f64.clamp(aj - yj * (ei - ej) / eta, lo, hi)
+                if std.f64.abs(aj_new - aj) < 1e-5f64 { continue }
+                let ai_new = ai + yi * yj * (aj - aj_new)
+                let b1 = b - ei - yi * (ai_new - ai) * kii - yj * (aj_new - aj) * kij
+                let b2 = b - ej - yi * (ai_new - ai) * kij - yj * (aj_new - aj) * kjj
+                let b_old = b
+                b = if ai_new > 0.0f64 && ai_new < c_reg {
+                    b1
+                } else if aj_new > 0.0f64 && aj_new < c_reg {
+                    b2
+                } else {
+                    0.5f64 * (b1 + b2)
+                }
+                let d_ai = yi * (ai_new - ai)
+                let d_aj = yj * (aj_new - aj)
+                let d_b = b - b_old
+                alphas[i] = ai_new
+                alphas[j] = aj_new
+                let ki_row = kmat.row(i)
+                let kj_row = kmat.row(j)
+                for t in 0u64..n {
+                    errors[t] = errors[t] + d_ai * ki_row[t] + d_aj * kj_row[t] + d_b
+                }
+                changed = changed + 1u64
+            }
+        }
+        if changed == 0u64 { passes = passes + 1u64 } else { passes = 0u64 }
+    }
+
+    // Compact to support vectors only!
+    let sv_idx: Vec<u64> = Vec.new<u64>()
+    let sv_a: Vec<f64> = Vec.new<f64>()
+    let sv_y: Vec<f64> = Vec.new<f64>()
+    for i in 0u64..n {
+        if alphas[i] > 1e-7f64 {
+            sv_idx.push(i)
+            sv_a.push(alphas[i])
+            sv_y.push(y_bin[i])
+        }
+    }
+    BinarySvm {
+        alphas: sv_a,
+        bias: b,
+        sv_x: x.take_rows(sv_idx.view_of()),
+        sv_y,
+        ktype, gamma, degree, coef0, pos_cls, neg_cls,
+    }
+}
+
+pub fn BinarySvm.decision_one(est: BinarySvm, q: [f64]) -> f64 {
+    let s = est.bias
+    for i in 0u64..est.alphas.len() {
+        s = s + est.alphas[i] * est.sv_y[i] * kernel_eval(q, est.sv_x.row(i), est.ktype, est.gamma, est.degree, est.coef0)
+    }
+    s
+}
+
+// ============================================================================
+// SVC (Binary & One-vs-One Multi-class SMO SVM)
+// ============================================================================
+pub struct SVC {
+    pub c_reg: f64,
+    pub ktype: KernelType,
+    pub gamma: f64,   // <= 0 means 'scale' = 1 / (d * var(X))
+    pub degree: u64,
+    pub coef0: f64,
+    pub tol: f64,
+    pub max_passes: u64,
+    pub n_classes: u64,
+    pub models: Vec<BinarySvm>,
+}
+
+pub fn SVC.new(c_reg: f64, ktype: KernelType, gamma: f64) -> SVC {
+    SVC {
+        c_reg, ktype, gamma, degree: 3u64, coef0: 0.0f64,
+        tol: 1e-3f64, max_passes: 10u64, n_classes: 0u64, models: Vec.new<BinarySvm>(),
+    }
+}
+
+priv fn compute_gamma_scale(x: Matrix) -> f64 {
+    let n = x.rows * x.cols
+    let mu = mean_f64(x.view())
+    let v = var_f64(x.view(), mu)
+    1.0f64 / std.f64.max(x.cols.to_f64() * v, 1e-12f64)
+}
+
+pub fn SVC.fit(mut est: SVC, x: Matrix, y: [u64]) needs { std.tasks.Tasks } {
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let g = if est.gamma <= 0.0f64 { compute_gamma_scale(x) } else { est.gamma }
+    est.gamma = g
+    let models: Vec<BinarySvm> = Vec.new<BinarySvm>()
+    let pair_id: u64 = 0u64
+    for c1 in 0u64..nc {
+        for c2 in (c1 + 1u64)..nc {
+            let idxs: Vec<u64> = Vec.new<u64>()
+            let yb: Vec<f64> = Vec.new<f64>()
+            for i in 0u64..y.len() {
+                if y[i] == c1 { idxs.push(i); yb.push(-1.0f64) }
+                else if y[i] == c2 { idxs.push(i); yb.push(1.0f64) }
+            }
+            let sub_x = x.take_rows(idxs.view_of())
+            models.push(train_binary_smo(
+                sub_x, yb.view_of(), est.c_reg, est.ktype, g, est.degree, est.coef0,
+                est.tol, est.max_passes, 42u64 + pair_id, c2, c1,
+            ))
+            pair_id = pair_id + 1u64
+        }
+    }
+    est.models = models
+}
+
+pub fn SVC.predict(est: SVC, x: Matrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    let votes: Vec<u64> = Vec.filled<u64>(est.n_classes, 0u64)
+    for r in 0u64..x.rows {
+        let row = x.row(r)
+        if est.n_classes == 2u64 {
+            let m = est.models[0u64]
+            out.push(if m.decision_one(row) >= 0.0f64 { m.pos_cls } else { m.neg_cls })
+        } else {
+            zero_u64(mut votes.items.slice_mut(0u64, est.n_classes))
+            for k in 0u64..est.models.len() {
+                let m = est.models[k]
+                let winner = if m.decision_one(row) >= 0.0f64 { m.pos_cls } else { m.neg_cls }
+                votes[winner] = votes[winner] + 1u64
+            }
+            out.push(argmax_u64(votes.view_of()))
+        }
+    }
+    out
+}
+
+// ============================================================================
+// SVR (epsilon-insensitive RBF/Linear SVR via dual coordinate descent)
+// ============================================================================
+pub struct SVR {
+    pub c_reg: f64,
+    pub epsilon: f64,
+    pub ktype: KernelType,
+    pub gamma: f64,
+    pub alphas: Vec<f64>, // signed beta = alpha - alpha*
+    pub bias: f64,
+    pub x_train: Matrix,
+}
+
+pub fn SVR.new(c_reg: f64, epsilon: f64, ktype: KernelType, gamma: f64) -> SVR {
+    SVR { c_reg, epsilon, ktype, gamma, alphas: Vec.new<f64>(), bias: 0.0f64, x_train: Matrix.zeros(0u64, 0u64) }
+}
+
+pub fn SVR.fit(mut est: SVR, x: Matrix, y: [f64], max_iter: u64) needs { std.tasks.Tasks } {
+    let n = x.rows
+    let g = if est.gamma <= 0.0f64 { compute_gamma_scale(x) } else { est.gamma }
+    est.gamma = g
+    let kmat = kernel_matrix_par(x, x, est.ktype, g, 3u64, 0.0f64)
+    let beta: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let preds: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+    let b = mean_f64(y)
+    for i in 0u64..n { preds[i] = b }
+
+    for _ in 0u64..max_iter {
+        let max_d: f64 = 0.0f64
+        for i in 0u64..n {
+            let kii = std.f64.max(kmat.data[i * n + i], 1e-12f64)
+            let res = y[i] - preds[i]
+            let step: f64 = 0.0f64
+            if res > est.epsilon {
+                step = (res - est.epsilon) / kii
+            } else if res < -est.epsilon {
+                step = (res + est.epsilon) / kii
+            }
+            let b_new = std.f64.clamp(beta[i] + step, -est.c_reg, est.c_reg)
+            let d = b_new - beta[i]
+            if std.f64.abs(d) > 1e-8f64 {
+                beta[i] = b_new
+                axpy_f64(d, kmat.row(i), mut preds.items.slice_mut(0u64, n))
+                if std.f64.abs(d) > max_d { max_d = std.f64.abs(d) }
+            }
+        }
+        // Recenter bias
+        let shift: f64 = 0.0f64
+        for i in 0u64..n { shift = shift + (y[i] - preds[i]) }
+        let db = shift / n.to_f64()
+        b = b + db
+        for i in 0u64..n { preds[i] = preds[i] + db }
+        if max_d < 1e-4f64 { break }
+    }
+    est.alphas = beta
+    est.bias = b
+    est.x_train = Matrix.clone_mat(x)
+}
+
+pub fn SVR.predict(est: SVR, x: Matrix) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(x.rows)
+    for r in 0u64..x.rows {
+        let row = x.row(r)
+        let s = est.bias
+        for i in 0u64..est.alphas.len() {
+            if std.f64.abs(est.alphas[i]) > 1e-9f64 {
+                s = s + est.alphas[i] * kernel_eval(row, est.x_train.row(i), est.ktype, est.gamma, 3u64, 0.0f64)
+            }
+        }
+        out.push(s)
+    }
+    out
+}
+
+// ============================================================================
+// LinearSVC (squared-hinge L2 primal via fast gradient descent with backtracking)
+// ============================================================================
+pub struct LinearSVC {
+    pub c_reg: f64,
+    pub max_iter: u64,
+    pub n_classes: u64,
+    pub weights: Matrix,
+    pub biases: Vec<f64>,
+}
+
+pub fn LinearSVC.new(c_reg: f64, max_iter: u64) -> LinearSVC {
+    LinearSVC { c_reg, max_iter, n_classes: 0u64, weights: Matrix.zeros(0u64, 0u64), biases: Vec.new<f64>() }
+}
+
+pub fn LinearSVC.fit(mut est: LinearSVC, x: Matrix, y: [u64]) {
+    let n = x.rows
+    let d = x.cols
+    let nc = num_classes(y)
+    est.n_classes = nc
+    let nr = if nc == 2u64 { 1u64 } else { nc }
+    let w = Matrix.zeros(nr, d)
+    let b: Vec<f64> = Vec.filled<f64>(nr, 0.0f64)
+    let grad_w: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+    for k in 0u64..nr {
+        let target_cls = if nr == 1u64 { 1u64 } else { k }
+        let wk = w.row_mut(k)
+        let bk: f64 = 0.0f64
+        let lr: f64 = 1.0f64 / (1.0f64 + est.c_reg * n.to_f64())
+        for _ in 0u64..est.max_iter {
+            for j in 0u64..d { grad_w[j] = wk[j] }
+            let grad_b: f64 = 0.0f64
+            let c2 = 2.0f64 * est.c_reg
+            for i in 0u64..n {
+                let row = x.row(i)
+                let yi = if y[i] == target_cls { 1.0f64 } else { -1.0f64 }
+                let m = 1.0f64 - yi * (dot_f64(row, wk) + bk)
+                if m > 0.0f64 {
+                    axpy_f64(-c2 * m * yi, row, mut grad_w.items.slice_mut(0u64, d))
+                    grad_b = grad_b - c2 * m * yi
+                }
+            }
+            let gn = dot_f64(grad_w.view_of(), grad_w.view_of()) + grad_b * grad_b
+            if gn < 1e-8f64 { break }
+            axpy_f64(-lr, grad_w.view_of(), mut wk)
+            bk = bk - lr * grad_b
+        }
+        b[k] = bk
+    }
+    est.weights = w
+    est.biases = b
+}
+
+pub fn LinearSVC.predict(est: LinearSVC, x: Matrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for r in 0u64..x.rows {
+        let row = x.row(r)
+        if est.n_classes == 2u64 {
+            out.push(if dot_f64(row, est.weights.row(0u64)) + est.biases[0u64] >= 0.0f64 { 1u64 } else { 0u64 })
+        } else {
+            let best_k: u64 = 0u64
+            let best_s = std.f64.NEG_INFINITY
+            for k in 0u64..est.n_classes {
+                let s = dot_f64(row, est.weights.row(k)) + est.biases[k]
+                if s > best_s { best_s = s; best_k = k }
+            }
+            out.push(best_k)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// KernelRidge (exact Cholesky on K + alpha*I, parallel kernel build!)
+// ============================================================================
+pub struct KernelRidge {
+    pub alpha: f64,
+    pub ktype: KernelType,
+    pub gamma: f64,
+    pub degree: u64,
+    pub coef0: f64,
+    pub dual_coef: Vec<f64>,
+    pub x_train: Matrix,
+}
+
+pub fn KernelRidge.new(alpha: f64, ktype: KernelType, gamma: f64) -> KernelRidge {
+    KernelRidge {
+        alpha, ktype, gamma, degree: 3u64, coef0: 0.0f64,
+        dual_coef: Vec.new<f64>(), x_train: Matrix.zeros(0u64, 0u64),
+    }
+}
+
+pub fn KernelRidge.fit(mut est: KernelRidge, x: Matrix, y: [f64]) needs { std.tasks.Tasks } fails { SklearnError } {
+    let n = x.rows
+    let g = if est.gamma <= 0.0f64 { compute_gamma_scale(x) } else { est.gamma }
+    est.gamma = g
+    let kmat = kernel_matrix_par(x, x, est.ktype, g, est.degree, est.coef0)
+    for i in 0u64..n { kmat.data[i * n + i] = kmat.data[i * n + i] + est.alpha }
+    let l = cholesky_par(kmat.view(), n)?
+    est.dual_coef = cholesky_solve(l.view_of(), n, y)
+    est.x_train = Matrix.clone_mat(x)
+}
+
+pub fn KernelRidge.predict(est: KernelRidge, x: Matrix) -> Vec<f64> needs { std.tasks.Tasks } {
+    let k_test = kernel_matrix_par(x, est.x_train, est.ktype, est.gamma, est.degree, est.coef0)
+    let out: Vec<f64> = Vec.filled<f64>(x.rows, 0.0f64)
+    matvec_f64(k_test.view(), x.rows, est.x_train.rows, est.dual_coef.view_of(), mut out.items.slice_mut(0u64, x.rows))
+    out
+}
+
+// ============================================================================
+// RBFSampler (Random Fourier Features) & Nystroem Kernel Approximation
+// ============================================================================
+pub struct RBFSampler {
+    pub gamma: f64,
+    pub n_components: u64,
+    pub seed: u64,
+    pub random_weights: Matrix, // [d, n_components]
+    pub random_offset: Vec<f64>,
+}
+
+pub fn RBFSampler.new(gamma: f64, n_components: u64, seed: u64) -> RBFSampler {
+    RBFSampler {
+        gamma, n_components, seed,
+        random_weights: Matrix.zeros(0u64, 0u64), random_offset: Vec.new<f64>(),
+    }
+}
+
+pub fn RBFSampler.fit(mut est: RBFSampler, x: Matrix) {
+    let d = x.cols
+    let m = est.n_components
+    let rng = std.rand.seeded(est.seed)
+    let scale = std.f64.sqrt(2.0f64 * est.gamma)
+    let w = Matrix.zeros(d, m)
+    for i in 0u64..(d * m) { w.data[i] = rng.normal() * scale }
+    let off: Vec<f64> = Vec.with_capacity<f64>(m)
+    for j in 0u64..m { off.push(rng.range_f64(0.0f64, std.f64.TAU)) }
+    est.random_weights = w
+    est.random_offset = off
+}
+
+pub fn RBFSampler.transform(est: RBFSampler, x: Matrix) -> Matrix needs { std.tasks.Tasks } {
+    let proj = matmul_mat_par(x, est.random_weights)
+    let scale = std.f64.sqrt(2.0f64 / est.n_components.to_f64())
+    for r in 0u64..proj.rows {
+        let off = r * est.n_components
+        for c in 0u64..est.n_components {
+            proj.data[off + c] = scale * std.f64.cos(proj.data[off + c] + est.random_offset[c])
+        }
+    }
+    proj
+}
+
+pub struct Nystroem {
+    pub ktype: KernelType,
+    pub gamma: f64,
+    pub n_components: u64,
+    pub seed: u64,
+    pub components: Matrix,
+    pub normalization: Matrix, // [k, k]
+}
+
+pub fn Nystroem.new(ktype: KernelType, gamma: f64, n_components: u64, seed: u64) -> Nystroem {
+    Nystroem {
+        ktype, gamma, n_components, seed,
+        components: Matrix.zeros(0u64, 0u64), normalization: Matrix.zeros(0u64, 0u64),
+    }
+}
+
+pub fn Nystroem.fit(mut est: Nystroem, x: Matrix) needs { std.tasks.Tasks } {
+    let n = x.rows
+    let k = std.num.min(est.n_components, n)
+    let g = if est.gamma <= 0.0f64 { compute_gamma_scale(x) } else { est.gamma }
+    est.gamma = g
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { idx.push(i) }
+    let rng = std.rand.seeded(est.seed)
+    rng.shuffle<u64>(mut idx.items.slice_mut(0u64, n))
+    let comps = x.take_rows(idx.view_of()[0u64..k])
+    let k_mat = kernel_matrix_par(comps, comps, est.ktype, g, 3u64, 0.0f64)
+    let (evals, evecs) = eigh_jacobi(k_mat.view(), k, 60u64)
+    let norm_m = Matrix.zeros(k, k)
+    for j in 0u64..k {
+        let inv_s = if evals[j] > 1e-12f64 { 1.0f64 / std.f64.sqrt(evals[j]) } else { 0.0f64 }
+        for r in 0u64..k { norm_m.data[r * k + j] = evecs.data[r * k + j] * inv_s }
+    }
+    est.components = comps
+    est.normalization = norm_m
+}
+
+pub fn Nystroem.transform(est: Nystroem, x: Matrix) -> Matrix needs { std.tasks.Tasks } {
+    let k_mat = kernel_matrix_par(x, est.components, est.ktype, est.gamma, 3u64, 0.0f64)
+    matmul_mat_par(k_mat, est.normalization)
+}

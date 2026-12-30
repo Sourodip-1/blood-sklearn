@@ -1,0 +1,208 @@
+namespace sklearn
+
+// ============================================================================
+// GaussianMixture (Full & Diagonal Covariance EM with k-means++ init!)
+// ============================================================================
+@derive(Copy)
+pub enum CovType {
+    Full,
+    Diag,
+}
+
+pub struct GaussianMixture {
+    pub n_components: u64,
+    pub cov_type: CovType,
+    pub max_iter: u64,
+    pub tol: f64,
+    pub reg_covar: f64,
+    pub seed: u64,
+    pub weights: Vec<f64>,
+    pub means: Matrix,            // [K, d]
+    pub covs: Vec<Matrix>,        // [K] each [d, d] (or diagonal entries for Diag)
+    pub lower_bound: f64,
+}
+
+pub fn GaussianMixture.new(n_components: u64, cov_type: CovType, max_iter: u64, seed: u64) -> GaussianMixture {
+    GaussianMixture {
+        n_components, cov_type, max_iter, tol: 1e-3f64, reg_covar: 1e-6f64, seed,
+        weights: Vec.new<f64>(), means: Matrix.zeros(0u64, 0u64), covs: Vec.new<Matrix>(),
+        lower_bound: std.f64.NEG_INFINITY,
+    }
+}
+
+priv fn compute_log_resp(
+    x: Matrix, k_cnt: u64, weights: [f64], means: Matrix, covs: [Matrix], cov_type: CovType,
+    reg_covar: f64, mut log_resp: Matrix,
+) -> f64 fails { SklearnError } {
+    let n = x.rows
+    let d = x.cols
+    let df = d.to_f64()
+    let log_2pi = std.f64.ln(std.f64.TAU)
+    let diff: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+
+    for k in 0u64..k_cnt {
+        let log_wk = std.f64.ln(std.f64.max(weights[k], 1e-12f64))
+        let mu = means.row(k)
+        match cov_type {
+            .Diag => {
+                let diag = covs[k]
+                let log_det: f64 = 0.0f64
+                for j in 0u64..d { log_det = log_det + std.f64.ln(diag.data[j] + reg_covar) }
+                let cst = log_wk - 0.5f64 * (df * log_2pi + log_det)
+                for i in 0u64..n {
+                    let row = x.row(i)
+                    let maha: f64 = 0.0f64
+                    for j in 0u64..d {
+                        let dv = row[j] - mu[j]
+                        maha = maha + (dv * dv) / (diag.data[j] + reg_covar)
+                    }
+                    log_resp.data[i * k_cnt + k] = cst - 0.5f64 * maha
+                }
+            }
+            .Full => {
+                let cov_reg = Matrix.clone_mat(covs[k])
+                for j in 0u64..d { cov_reg.data[j * d + j] = cov_reg.data[j * d + j] + reg_covar }
+                let l = cholesky_jitter(cov_reg.view(), d)?
+                let log_det = log_det_from_cholesky(l.view_of(), d)
+                let cst = log_wk - 0.5f64 * (df * log_2pi + log_det)
+                let y_sol: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+                for i in 0u64..n {
+                    let row = x.row(i)
+                    for j in 0u64..d { diff[j] = row[j] - mu[j] }
+                    // Forward solve L y = diff
+                    let maha: f64 = 0.0f64
+                    for r in 0u64..d {
+                        let s = diff[r]
+                        for c in 0u64..r { s = s - l[r * d + c] * y_sol[c] }
+                        let yr = s / l[r * d + r]
+                        y_sol[r] = yr
+                        maha = std.f64.fma(yr, yr, maha)
+                    }
+                    log_resp.data[i * k_cnt + k] = cst - 0.5f64 * maha
+                }
+            }
+        }
+    }
+    let ll: f64 = 0.0f64
+    for i in 0u64..n {
+        let off = i * k_cnt
+        let lse = log_sum_exp(log_resp.data.view_of()[off..(off + k_cnt)])
+        ll = ll + lse
+        for k in 0u64..k_cnt {
+            log_resp.data[off + k] = std.f64.exp(log_resp.data[off + k] - lse)
+        }
+    }
+    ll / n.to_f64()
+}
+
+pub fn GaussianMixture.fit(mut est: GaussianMixture, x: Matrix) needs { std.tasks.Tasks } fails { SklearnError } {
+    let n = x.rows
+    let d = x.cols
+    let k_cnt = est.n_components
+    // Initialize with KMeans++
+    let km = KMeans.new(k_cnt, 20u64, 1u64, est.seed)
+    km.fit(x)
+    let means = km.centroids
+    let weights: Vec<f64> = Vec.filled<f64>(k_cnt, 1.0f64 / k_cnt.to_f64())
+    let covs: Vec<Matrix> = Vec.new<Matrix>()
+    for _ in 0u64..k_cnt {
+        match est.cov_type {
+            .Full => covs.push(Matrix.identity(d)),
+            .Diag => covs.push(Matrix.filled(1u64, d, 1.0f64)),
+        }
+    }
+    let resp = Matrix.zeros(n, k_cnt)
+    let prev_ll = std.f64.NEG_INFINITY
+
+    for _ in 0u64..est.max_iter {
+        let ll = compute_log_resp(
+            x, k_cnt, weights.view_of(), means, covs.view_of(), est.cov_type, est.reg_covar, mut resp,
+        )?
+        // M-step
+        for k in 0u64..k_cnt {
+            let nk: f64 = 0.0f64
+            for i in 0u64..n { nk = nk + resp.data[i * k_cnt + k] }
+            let nk_safe = std.f64.max(nk, 1e-10f64)
+            weights[k] = nk_safe / n.to_f64()
+            let mu_k = means.row_mut(k)
+            zero_f64(mut mu_k)
+            for i in 0u64..n {
+                axpy_f64(resp.data[i * k_cnt + k], x.row(i), mut mu_k)
+            }
+            scal_f64(1.0f64 / nk_safe, mut mu_k)
+            match est.cov_type {
+                .Diag => {
+                    zero_f64(mut covs[k].slice_mut())
+                    for i in 0u64..n {
+                        let r_ik = resp.data[i * k_cnt + k]
+                        let row = x.row(i)
+                        for j in 0u64..d {
+                            let dv = row[j] - means.data[k * d + j]
+                            covs[k].data[j] = std.f64.fma(r_ik * dv, dv, covs[k].data[j])
+                        }
+                    }
+                    scal_f64(1.0f64 / nk_safe, mut covs[k].slice_mut())
+                }
+                .Full => {
+                    zero_f64(mut covs[k].slice_mut())
+                    let diff: Vec<f64> = Vec.filled<f64>(d, 0.0f64)
+                    for i in 0u64..n {
+                        let r_ik = resp.data[i * k_cnt + k]
+                        let row = x.row(i)
+                        for j in 0u64..d { diff[j] = row[j] - means.data[k * d + j] }
+                        for a in 0u64..d {
+                            let s = r_ik * diff[a]
+                            for b in a..d {
+                                covs[k].data[a * d + b] = std.f64.fma(s, diff[b], covs[k].data[a * d + b])
+                            }
+                        }
+                    }
+                    let inv = 1.0f64 / nk_safe
+                    for a in 0u64..d {
+                        for b in a..d {
+                            let v = covs[k].data[a * d + b] * inv
+                            covs[k].data[a * d + b] = v
+                            covs[k].data[b * d + a] = v
+                        }
+                    }
+                }
+            }
+        }
+        if std.f64.abs(ll - prev_ll) < est.tol {
+            prev_ll = ll
+            break
+        }
+        prev_ll = ll
+    }
+    est.weights = weights
+    est.means = means
+    est.covs = covs
+    est.lower_bound = prev_ll
+}
+
+pub fn GaussianMixture.predict_proba(est: GaussianMixture, x: Matrix) -> Matrix fails { SklearnError } {
+    let resp = Matrix.zeros(x.rows, est.n_components)
+    let _ = compute_log_resp(
+        x, est.n_components, est.weights.view_of(), est.means, est.covs.view_of(),
+        est.cov_type, est.reg_covar, mut resp,
+    )?
+    resp
+}
+
+pub fn GaussianMixture.predict(est: GaussianMixture, x: Matrix) -> Vec<u64> fails { SklearnError } {
+    let proba = est.predict_proba(x)?
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for i in 0u64..x.rows { out.push(argmax_f64(proba.row(i))) }
+    out
+}
+
+pub fn GaussianMixture.bic(est: GaussianMixture, x: Matrix) -> f64 {
+    let k = est.n_components
+    let d = x.cols
+    let cov_params = match est.cov_type {
+        .Full => k * d * (d + 1u64) / 2u64,
+        .Diag => k * d,
+    }
+    let n_params = (cov_params + k * d + k - 1u64).to_f64()
+    -2.0f64 * est.lower_bound * x.rows.to_f64() + n_params * std.f64.ln(x.rows.to_f64())
+}

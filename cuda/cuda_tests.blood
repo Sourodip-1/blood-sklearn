@@ -1,0 +1,103 @@
+namespace cuda
+
+test "device discovery and buffer round-trip" {
+    provide { CudaFfi } {
+        let count = device_count()?
+        assert count >= 1i32
+
+        let ctx = GpuContext.open(0i32)?
+        defer ctx.close()
+        assert ctx.major >= 5i32
+        assert ctx.total_bytes > 0u64
+
+        let input: Vec<f32> = [1.5f32, -2.25f32, 3.0f32, 42.5f32]
+        let d_a = GpuBuf.from_slice(ctx, input.view_of())?
+        defer d_a.free()
+        let d_b = GpuBuf.zeros(ctx, 4u64)?
+        defer d_b.free()
+        d_b.copy_from_buf(d_a)?
+
+        let out = d_b.to_vec()?
+        assert out[0u64] == 1.5f32
+        assert out[1u64] == -2.25f32
+        assert out[2u64] == 3.0f32
+        assert out[3u64] == 42.5f32
+
+        d_b.zero()?
+        let z = d_b.to_vec()?
+        assert z[0u64] == 0.0f32
+        assert z[3u64] == 0.0f32
+    }
+}
+
+test "ptx saxpy runs without nvcc or nvrtc" {
+    provide { CudaFfi } {
+        let ctx = GpuContext.open(0i32)?
+        defer ctx.close()
+
+        let hx: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        let hy: Vec<f32> = [10.0f32, 20.0f32, 30.0f32, 40.0f32]
+        let dx = GpuBuf.from_slice(ctx, hx.view_of())?
+        defer dx.free()
+        let dy = GpuBuf.from_slice(ctx, hy.view_of())?
+        defer dy.free()
+
+        let mod = GpuModule.load_ptx(ctx, ptx_saxpy())?
+        defer mod.unload()
+        let k = mod.get_fn("saxpy")?
+
+        let args = KernelArgs.new()
+        args.push_buf(dx)
+        args.push_buf(dy)
+        args.push_f32(3.0f32)
+        args.push_u32(4u32)
+        launch_1d(k, 4u64, 32u32, args)?
+        ctx.sync()?
+
+        let out = dy.to_vec()?
+        assert out[0u64] == 13.0f32
+        assert out[1u64] == 26.0f32
+        assert out[2u64] == 39.0f32
+        assert out[3u64] == 52.0f32
+    }
+}
+
+test "nvrtc ml kernels and cublas sgemm when available" {
+    provide { CudaFfi } {
+        let ctx = GpuContext.open(0i32)?
+        defer ctx.close()
+        if !has_nvrtc() || !has_cublas() {
+            return
+        }
+        let ml = MlKernels.compile(ctx)?
+        defer ml.unload()
+        let blas = BlasHandle.create(ctx)?
+        defer blas.destroy()
+
+        // 2x2: [[1, 2], [3, 4]] @ [[5, 6], [7, 8]] = [[19, 22], [43, 50]]
+        let a: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        let b: Vec<f32> = [5.0f32, 6.0f32, 7.0f32, 8.0f32]
+        let da = GpuBuf.from_slice(ctx, a.view_of())?
+        defer da.free()
+        let db = GpuBuf.from_slice(ctx, b.view_of())?
+        defer db.free()
+        let dc = GpuBuf.zeros(ctx, 4u64)?
+        defer dc.free()
+
+        launch_matmul_tiled(ml, da, db, mut dc, 2i32, 2i32, 2i32)?
+        ctx.sync()?
+        let ct = dc.to_vec()?
+        assert ct[0u64] == 19.0f32
+        assert ct[1u64] == 22.0f32
+        assert ct[2u64] == 43.0f32
+        assert ct[3u64] == 50.0f32
+
+        sgemm_nn(blas, da, db, mut dc, 2i32, 2i32, 2i32)?
+        ctx.sync()?
+        let cc = dc.to_vec()?
+        assert cc[0u64] == 19.0f32
+        assert cc[1u64] == 22.0f32
+        assert cc[2u64] == 43.0f32
+        assert cc[3u64] == 50.0f32
+    }
+}

@@ -1,0 +1,444 @@
+namespace cuda
+
+extern service CudaFfi {
+    fn last_error(mut dst: [u8]) -> u64 = "bcuda_last_error"
+    fn init() -> i32 = "bcuda_init"
+    fn device_count(mut out_count: i32) -> i32 = "bcuda_device_count"
+    fn device_name(ordinal: i32, mut dst: [u8], mut out_len: u64) -> i32 = "bcuda_device_name"
+    fn device_info(ordinal: i32, mut major: i32, mut minor: i32, mut sms: i32, mut total_bytes: u64) -> i32 = "bcuda_device_info"
+    fn ctx_create(ordinal: i32, mut out_ctx: u64) -> i32 = "bcuda_ctx_create"
+    fn ctx_release(ordinal: i32) -> i32 = "bcuda_ctx_release"
+    fn ctx_sync() -> i32 = "bcuda_ctx_sync"
+    fn mem_info(mut out_free: u64, mut out_total: u64) -> i32 = "bcuda_mem_info"
+    fn alloc(bytes: u64, mut out_ptr: u64) -> i32 = "bcuda_alloc"
+    fn free(ptr: u64) -> i32 = "bcuda_free"
+    fn zero_u32(ptr: u64, count: u64) -> i32 = "bcuda_zero_u32"
+    fn copy_h2d_f32(dst: u64, src: [f32]) -> i32 = "bcuda_copy_h2d_f32"
+    fn copy_d2h_f32(mut dst: [f32], src: u64) -> i32 = "bcuda_copy_d2h_f32"
+    fn copy_h2d_u32(dst: u64, src: [u32]) -> i32 = "bcuda_copy_h2d_u32"
+    fn copy_d2d_bytes(dst: u64, src: u64, bytes: u64) -> i32 = "bcuda_copy_d2d_bytes"
+    fn has_nvrtc() -> i32 = "bcuda_has_nvrtc"
+    fn has_cublas() -> i32 = "bcuda_has_cublas"
+    fn module_load_ptx(ptx: [u8], mut out_mod: u64) -> i32 = "bcuda_module_load_ptx"
+    fn module_compile_cuda(src: [u8], name: [u8], major: i32, minor: i32, mut out_mod: u64) -> i32 = "bcuda_module_compile_cuda"
+    fn module_unload(hmod: u64) -> i32 = "bcuda_module_unload"
+    fn module_get_fn(hmod: u64, name: [u8], mut out_fn: u64) -> i32 = "bcuda_module_get_fn"
+    fn launch_packed(
+        hfn: u64,
+        gx: u32, gy: u32, gz: u32,
+        bx: u32, by: u32, bz: u32,
+        shared_mem: u32,
+        vals: [u64],
+        tags: [u32],
+    ) -> i32 = "bcuda_launch_packed"
+    fn cublas_create(mut out_handle: u64) -> i32 = "bcuda_cublas_create"
+    fn cublas_destroy(handle: u64) -> i32 = "bcuda_cublas_destroy"
+    fn cublas_sgemm_rm(
+        handle: u64,
+        trans_a: i32, trans_b: i32,
+        m: i32, n: i32, k: i32,
+        alpha: f32,
+        a_ptr: u64, lda: i32,
+        b_ptr: u64, ldb: i32,
+        beta: f32,
+        c_ptr: u64, ldc: i32,
+    ) -> i32 = "bcuda_cublas_sgemm_rm"
+    fn cublas_sgemm_batched_rm(
+        handle: u64,
+        trans_a: i32, trans_b: i32,
+        m: i32, n: i32, k: i32,
+        alpha: f32,
+        a_ptr: u64, lda: i32, stride_a: i64,
+        b_ptr: u64, ldb: i32, stride_b: i64,
+        beta: f32,
+        c_ptr: u64, ldc: i32, stride_c: i64,
+        batch_count: i32,
+    ) -> i32 = "bcuda_cublas_sgemm_batched_rm"
+}
+
+pub struct CudaError {
+    pub code: i32,
+    pub msg: str,
+}
+
+priv fn make_error(code: i32) -> CudaError needs { CudaFfi } {
+    let buf: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+    let n = CudaFfi.last_error(mut buf.items.slice_mut(0u64, 1024u64))
+    let msg = std.text.from_utf8_slice(buf.view_of()[0u64..n]) catch {
+        std.Malformed { .. } => "CUDA error code $code"
+    }
+    CudaError { code, msg }
+}
+
+priv fn check_rc(rc: i32) needs { CudaFfi } fails { CudaError } {
+    if rc != 0i32 {
+        fail make_error(rc)
+    }
+}
+
+pub struct DeviceInfo {
+    pub ordinal: i32,
+    pub name: str,
+    pub major: i32,
+    pub minor: i32,
+    pub sms: i32,
+    pub total_bytes: u64,
+}
+
+@derive(Copy)
+pub struct MemInfo {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+pub fn init() needs { CudaFfi } fails { CudaError } {
+    check_rc(CudaFfi.init())?
+}
+
+pub fn device_count() -> i32 needs { CudaFfi } fails { CudaError } {
+    init()?
+    let c: i32 = 0i32
+    check_rc(CudaFfi.device_count(mut c))?
+    c
+}
+
+pub fn device_info(ordinal: i32) -> DeviceInfo needs { CudaFfi } fails { CudaError } {
+    init()?
+    let buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let name_len: u64 = 0u64
+    check_rc(CudaFfi.device_name(ordinal, mut buf.items.slice_mut(0u64, 256u64), mut name_len))?
+    let name = std.text.from_utf8_slice(buf.view_of()[0u64..name_len]) catch {
+        std.Malformed { .. } => "NVIDIA GPU"
+    }
+    let major: i32 = 0i32
+    let minor: i32 = 0i32
+    let sms: i32 = 0i32
+    let total_bytes: u64 = 0u64
+    check_rc(CudaFfi.device_info(ordinal, mut major, mut minor, mut sms, mut total_bytes))?
+    DeviceInfo { ordinal, name, major, minor, sms, total_bytes }
+}
+
+pub fn has_nvrtc() -> bool needs { CudaFfi } {
+    CudaFfi.has_nvrtc() != 0i32
+}
+
+pub fn has_cublas() -> bool needs { CudaFfi } {
+    CudaFfi.has_cublas() != 0i32
+}
+
+// High-level linear GPU resources: compiler enforces explicit release with no leaks or double-frees.
+pub linear struct GpuContext {
+    pub ordinal: i32,
+    pub raw: u64,
+    pub major: i32,
+    pub minor: i32,
+    pub sms: i32,
+    pub total_bytes: u64,
+    pub name: str,
+}
+
+pub fn GpuContext.open(ordinal: i32) -> GpuContext needs { CudaFfi } fails { CudaError } {
+    init()?
+    let info = device_info(ordinal)?
+    let raw: u64 = 0u64
+    check_rc(CudaFfi.ctx_create(ordinal, mut raw))?
+    GpuContext {
+        ordinal,
+        raw,
+        major: info.major,
+        minor: info.minor,
+        sms: info.sms,
+        total_bytes: info.total_bytes,
+        name: info.name,
+    }
+}
+
+pub fn GpuContext.sync(ctx: GpuContext) needs { CudaFfi } fails { CudaError } {
+    let _ = ctx.raw
+    check_rc(CudaFfi.ctx_sync())?
+}
+
+pub fn GpuContext.mem_info(ctx: GpuContext) -> MemInfo needs { CudaFfi } fails { CudaError } {
+    let _ = ctx.raw
+    let free_bytes: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    check_rc(CudaFfi.mem_info(mut free_bytes, mut total_bytes))?
+    MemInfo { free_bytes, total_bytes }
+}
+
+pub fn GpuContext.close(move ctx: GpuContext) needs { CudaFfi } {
+    let GpuContext { ordinal, raw: _, major: _, minor: _, sms: _, total_bytes: _, name: _ } = ctx
+    let _ = CudaFfi.ctx_release(ordinal)
+}
+
+// Typed f32 device buffer (linear ownership prevents VRAM leaks & use-after-free).
+pub linear struct GpuBuf {
+    priv ptr_raw: u64,
+    pub len: u64,
+}
+
+pub fn GpuBuf.ptr(b: GpuBuf) -> u64 {
+    b.ptr_raw
+}
+
+pub fn GpuBuf.bytes(b: GpuBuf) -> u64 {
+    b.len * 4u64
+}
+
+pub fn GpuBuf.alloc(ctx: GpuContext, len: u64) -> GpuBuf needs { CudaFfi } fails { CudaError } {
+    let _ = ctx.raw
+    if len == 0u64 {
+        return GpuBuf { ptr_raw: 0u64, len: 0u64 }
+    }
+    let ptr: u64 = 0u64
+    check_rc(CudaFfi.alloc(len * 4u64, mut ptr))?
+    GpuBuf { ptr_raw: ptr, len }
+}
+
+pub fn GpuBuf.zeros(ctx: GpuContext, len: u64) -> GpuBuf needs { CudaFfi } fails { CudaError } {
+    let b = GpuBuf.alloc(ctx, len)?
+    let rc = CudaFfi.zero_u32(b.ptr_raw, len)
+    if rc != 0i32 {
+        let err = make_error(rc)
+        b.free()
+        fail err
+    }
+    b
+}
+
+pub fn GpuBuf.from_slice(ctx: GpuContext, xs: [f32]) -> GpuBuf needs { CudaFfi } fails { CudaError } {
+    let b = GpuBuf.alloc(ctx, xs.len())?
+    let rc = CudaFfi.copy_h2d_f32(b.ptr_raw, xs)
+    if rc != 0i32 {
+        let err = make_error(rc)
+        b.free()
+        fail err
+    }
+    b
+}
+
+pub fn GpuBuf.copy_from(mut b: GpuBuf, xs: [f32]) needs { CudaFfi } fails { CudaError } {
+    assert xs.len() <= b.len
+    check_rc(CudaFfi.copy_h2d_f32(b.ptr_raw, xs))?
+}
+
+pub fn GpuBuf.copy_to(b: GpuBuf, mut dst: [f32]) needs { CudaFfi } fails { CudaError } {
+    assert dst.len() <= b.len
+    check_rc(CudaFfi.copy_d2h_f32(mut dst, b.ptr_raw))?
+}
+
+pub fn GpuBuf.to_vec(b: GpuBuf) -> Vec<f32> needs { CudaFfi } fails { CudaError } {
+    let out: Vec<f32> = Vec.filled<f32>(b.len, 0.0f32)
+    check_rc(CudaFfi.copy_d2h_f32(mut out.items.slice_mut(0u64, b.len), b.ptr_raw))?
+    out
+}
+
+pub fn GpuBuf.zero(mut b: GpuBuf) needs { CudaFfi } fails { CudaError } {
+    check_rc(CudaFfi.zero_u32(b.ptr_raw, b.len))?
+}
+
+pub fn GpuBuf.copy_from_buf(mut dst: GpuBuf, src: GpuBuf) needs { CudaFfi } fails { CudaError } {
+    assert src.len <= dst.len
+    check_rc(CudaFfi.copy_d2d_bytes(dst.ptr_raw, src.ptr_raw, src.len * 4u64))?
+}
+
+pub fn GpuBuf.free(move b: GpuBuf) needs { CudaFfi } {
+    let GpuBuf { ptr_raw, len: _ } = b
+    let _ = CudaFfi.free(ptr_raw)
+}
+
+// Typed u32 device buffer (e.g., token IDs, integer labels).
+pub linear struct GpuU32Buf {
+    priv ptr_raw: u64,
+    pub len: u64,
+}
+
+pub fn GpuU32Buf.ptr(b: GpuU32Buf) -> u64 {
+    b.ptr_raw
+}
+
+pub fn GpuU32Buf.alloc(ctx: GpuContext, len: u64) -> GpuU32Buf needs { CudaFfi } fails { CudaError } {
+    let _ = ctx.raw
+    if len == 0u64 {
+        return GpuU32Buf { ptr_raw: 0u64, len: 0u64 }
+    }
+    let ptr: u64 = 0u64
+    check_rc(CudaFfi.alloc(len * 4u64, mut ptr))?
+    GpuU32Buf { ptr_raw: ptr, len }
+}
+
+pub fn GpuU32Buf.from_slice(ctx: GpuContext, xs: [u32]) -> GpuU32Buf needs { CudaFfi } fails { CudaError } {
+    let b = GpuU32Buf.alloc(ctx, xs.len())?
+    let rc = CudaFfi.copy_h2d_u32(b.ptr_raw, xs)
+    if rc != 0i32 {
+        let err = make_error(rc)
+        b.free()
+        fail err
+    }
+    b
+}
+
+pub fn GpuU32Buf.copy_from(mut b: GpuU32Buf, xs: [u32]) needs { CudaFfi } fails { CudaError } {
+    assert xs.len() <= b.len
+    check_rc(CudaFfi.copy_h2d_u32(b.ptr_raw, xs))?
+}
+
+pub fn GpuU32Buf.free(move b: GpuU32Buf) needs { CudaFfi } {
+    let GpuU32Buf { ptr_raw, len: _ } = b
+    let _ = CudaFfi.free(ptr_raw)
+}
+
+// CUDA module & kernel handles
+pub linear struct GpuModule {
+    priv raw: u64,
+}
+
+@derive(Copy)
+pub struct GpuKernel {
+    pub raw: u64,
+}
+
+pub fn GpuModule.load_ptx(ctx: GpuContext, ptx: str) -> GpuModule needs { CudaFfi } fails { CudaError } {
+    let _ = ctx.raw
+    let raw: u64 = 0u64
+    let bs: [u8] = ptx
+    check_rc(CudaFfi.module_load_ptx(bs, mut raw))?
+    GpuModule { raw }
+}
+
+pub fn GpuModule.compile_cuda(ctx: GpuContext, source: str, unit_name: str) -> GpuModule needs { CudaFfi } fails { CudaError } {
+    let raw: u64 = 0u64
+    let src_b: [u8] = source
+    let name_b: [u8] = unit_name
+    check_rc(CudaFfi.module_compile_cuda(src_b, name_b, ctx.major, ctx.minor, mut raw))?
+    GpuModule { raw }
+}
+
+pub fn GpuModule.get_fn(m: GpuModule, name: str) -> GpuKernel needs { CudaFfi } fails { CudaError } {
+    let hfn: u64 = 0u64
+    let nb: [u8] = name
+    check_rc(CudaFfi.module_get_fn(m.raw, nb, mut hfn))?
+    GpuKernel { raw: hfn }
+}
+
+pub fn GpuModule.unload(move m: GpuModule) needs { CudaFfi } {
+    let GpuModule { raw } = m
+    let _ = CudaFfi.module_unload(raw)
+}
+
+// Safe packed kernel argument builder (no std.Unsafe required).
+pub struct KernelArgs {
+    priv vals: Vec<u64>,
+    priv tags: Vec<u32>,
+}
+
+pub fn KernelArgs.new() -> KernelArgs {
+    KernelArgs { vals: Vec.new<u64>(), tags: Vec.new<u32>() }
+}
+
+pub fn KernelArgs.clear(mut a: KernelArgs) {
+    a.vals.clear()
+    a.tags.clear()
+}
+
+pub fn KernelArgs.push_ptr(mut a: KernelArgs, ptr: u64) {
+    a.vals.push(ptr)
+    a.tags.push(0u32)
+}
+
+pub fn KernelArgs.push_buf(mut a: KernelArgs, b: GpuBuf) {
+    a.vals.push(b.ptr_raw)
+    a.tags.push(0u32)
+}
+
+pub fn KernelArgs.push_buf_off(mut a: KernelArgs, b: GpuBuf, elem_off: u64) {
+    a.vals.push(b.ptr_raw + elem_off * 4u64)
+    a.tags.push(0u32)
+}
+
+pub fn KernelArgs.push_u32_buf(mut a: KernelArgs, b: GpuU32Buf) {
+    a.vals.push(b.ptr_raw)
+    a.tags.push(0u32)
+}
+
+pub fn KernelArgs.push_u32(mut a: KernelArgs, v: u32) {
+    a.vals.push(v.to_u64())
+    a.tags.push(1u32)
+}
+
+pub fn KernelArgs.push_i32(mut a: KernelArgs, v: i32) {
+    a.vals.push(v.to_u32().to_u64())
+    a.tags.push(1u32)
+}
+
+pub fn KernelArgs.push_f32(mut a: KernelArgs, v: f32) {
+    a.vals.push(std.f32.to_bits(v).to_u64())
+    a.tags.push(2u32)
+}
+
+pub fn launch(
+    k: GpuKernel,
+    gx: u32, gy: u32, gz: u32,
+    bx: u32, by: u32, bz: u32,
+    shared_mem: u32,
+    args: KernelArgs,
+) needs { CudaFfi } fails { CudaError } {
+    check_rc(CudaFfi.launch_packed(
+        k.raw, gx, gy, gz, bx, by, bz, shared_mem,
+        args.vals.view_of(), args.tags.view_of(),
+    ))?
+}
+
+pub fn launch_1d(k: GpuKernel, total_threads: u64, block_size: u32, args: KernelArgs) needs { CudaFfi } fails { CudaError } {
+    let bs = block_size.to_u64()
+    let grid = ((total_threads + bs - 1u64) / bs).to_u32()
+    launch(k, grid, 1u32, 1u32, block_size, 1u32, 1u32, 0u32, args)?
+}
+
+// cuBLAS handle & row-major SGEMM helpers
+pub linear struct BlasHandle {
+    priv raw: u64,
+}
+
+pub fn BlasHandle.create(ctx: GpuContext) -> BlasHandle needs { CudaFfi } fails { CudaError } {
+    let _ = ctx.raw
+    let raw: u64 = 0u64
+    check_rc(CudaFfi.cublas_create(mut raw))?
+    BlasHandle { raw }
+}
+
+pub fn BlasHandle.destroy(move h: BlasHandle) needs { CudaFfi } {
+    let BlasHandle { raw } = h
+    let _ = CudaFfi.cublas_destroy(raw)
+}
+
+// Row-major C[m,n] = alpha * op(A) @ op(B) + beta * C
+pub fn sgemm(
+    h: BlasHandle,
+    trans_a: bool, trans_b: bool,
+    m: i32, n: i32, k: i32,
+    alpha: f32,
+    a_ptr: u64, lda: i32,
+    b_ptr: u64, ldb: i32,
+    beta: f32,
+    c_ptr: u64, ldc: i32,
+) needs { CudaFfi } fails { CudaError } {
+    let ta = if trans_a { 1i32 } else { 0i32 }
+    let tb = if trans_b { 1i32 } else { 0i32 }
+    check_rc(CudaFfi.cublas_sgemm_rm(h.raw, ta, tb, m, n, k, alpha, a_ptr, lda, b_ptr, ldb, beta, c_ptr, ldc))?
+}
+
+pub fn sgemm_nn(h: BlasHandle, a: GpuBuf, b: GpuBuf, mut c: GpuBuf, m: i32, k: i32, n: i32) needs { CudaFfi } fails { CudaError } {
+    let _ = c.len
+    sgemm(h, false, false, m, n, k, 1.0f32, a.ptr_raw, k, b.ptr_raw, n, 0.0f32, c.ptr_raw, n)?
+}
+
+pub fn sgemm_nt(h: BlasHandle, a: GpuBuf, b: GpuBuf, mut c: GpuBuf, m: i32, k: i32, n: i32) needs { CudaFfi } fails { CudaError } {
+    let _ = c.len
+    sgemm(h, false, true, m, n, k, 1.0f32, a.ptr_raw, k, b.ptr_raw, k, 0.0f32, c.ptr_raw, n)?
+}
+
+pub fn sgemm_tn_add(h: BlasHandle, a: GpuBuf, b: GpuBuf, mut c: GpuBuf, m: i32, k: i32, n: i32) needs { CudaFfi } fails { CudaError } {
+    let _ = c.len
+    sgemm(h, true, false, m, n, k, 1.0f32, a.ptr_raw, m, b.ptr_raw, n, 1.0f32, c.ptr_raw, n)?
+}

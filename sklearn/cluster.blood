@@ -1,0 +1,436 @@
+namespace sklearn
+
+// ============================================================================
+// KMeans (k-means++ init + parallel SIMD Lloyd's & multi-restart!)
+// ============================================================================
+pub struct KMeans {
+    pub k: u64,
+    pub max_iter: u64,
+    pub tol: f64,
+    pub n_init: u64,
+    pub seed: u64,
+    pub centroids: Matrix,
+    pub labels: Vec<u64>,
+    pub inertia: f64,
+    pub n_iter: u64,
+}
+
+pub fn KMeans.new(k: u64, max_iter: u64, n_init: u64, seed: u64) -> KMeans {
+    KMeans {
+        k, max_iter, tol: 1e-4f64, n_init, seed,
+        centroids: Matrix.zeros(0u64, 0u64),
+        labels: Vec.new<u64>(),
+        inertia: std.f64.INFINITY,
+        n_iter: 0u64,
+    }
+}
+
+// Greedy k-means++ initialization (matches scikit-learn's n_local_trials = 2 + floor(ln(k)))
+priv fn kmeans_pp_init(x: Matrix, k: u64, mut rng: std.rand.Rng) -> Matrix {
+    let n = x.rows
+    let d = x.cols
+    let centers = Matrix.zeros(k, d)
+    let first = rng.below(n)
+    let f_row = x.row(first)
+    for j in 0u64..d { centers.data[j] = f_row[j] }
+    let min_d2: Vec<f64> = Vec.filled<f64>(n, std.f64.INFINITY)
+    let n_trials = 2u64 + std.f64.floor(std.f64.ln(std.f64.max(k.to_f64(), 1.0f64))).to_u64()
+    let prev_c = centers.row(0u64)
+    let current_pot: f64 = 0.0f64
+    for i in 0u64..n {
+        let d2 = sq_dist_f64(x.row(i), prev_c)
+        min_d2[i] = d2
+        current_pot = current_pot + d2
+    }
+
+    for c in 1u64..k {
+        if current_pot <= 0.0f64 {
+            let chosen = rng.below(n)
+            let crow = x.row(chosen)
+            let off = c * d
+            for j in 0u64..d { centers.data[off + j] = crow[j] }
+            continue
+        }
+        let best_cand: u64 = 0u64
+        let best_pot = std.f64.INFINITY
+        for _t in 0u64..n_trials {
+            let target = rng.unit() * current_pot
+            let acc: f64 = 0.0f64
+            let chosen: u64 = n - 1u64
+            for i in 0u64..n {
+                acc = acc + min_d2[i]
+                if acc >= target { chosen = i; break }
+            }
+            let c_row = x.row(chosen)
+            let pot: f64 = 0.0f64
+            for i in 0u64..n {
+                let d2 = sq_dist_f64(x.row(i), c_row)
+                let md = if d2 < min_d2[i] { d2 } else { min_d2[i] }
+                pot = pot + md
+            }
+            if pot < best_pot {
+                best_pot = pot
+                best_cand = chosen
+            }
+        }
+        let crow = x.row(best_cand)
+        let off = c * d
+        for j in 0u64..d { centers.data[off + j] = crow[j] }
+        let new_pot: f64 = 0.0f64
+        for i in 0u64..n {
+            let d2 = sq_dist_f64(x.row(i), crow)
+            if d2 < min_d2[i] { min_d2[i] = d2 }
+            new_pot = new_pot + min_d2[i]
+        }
+        current_pot = new_pot
+    }
+    centers
+}
+
+priv fn kmeans_once(
+    x: Matrix, k: u64, max_iter: u64, tol: f64, seed: u64,
+) -> (Matrix, Vec<u64>, f64, u64) needs { std.tasks.Tasks } {
+    let n = x.rows
+    let d = x.cols
+    let rng = std.rand.seeded(seed)
+    let centers = kmeans_pp_init(x, k, mut rng)
+    let labels: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let w = std.num.max(1u64, std.tasks.Tasks.width())
+    let use_par = w > 1u64 && n * k * d > 100_000u64
+    let n_chunks = if use_par { w } else { 1u64 }
+    let chunk_sz = (n + n_chunks - 1u64) / n_chunks
+    let xv = x.view()
+    let inertia: f64 = 0.0f64
+    let iters: u64 = 0u64
+    let new_centers = Matrix.zeros(k, d)
+    let counts: Vec<u64> = Vec.filled<u64>(k, 0u64)
+    let part_inertia: Vec<f64> = Vec.filled<f64>(n_chunks, 0.0f64)
+
+    for it in 0u64..max_iter {
+        iters = it + 1u64
+        let cv = centers.view()
+        if use_par {
+            // Parallel assignment step (zero contention!)
+            std.tasks.par_for_chunks_mut(mut labels.items.slice_mut(0u64, n), chunk_sz) { ci, mut lbl_chunk =>
+                let r0 = ci * chunk_sz
+                let loc_in: f64 = 0.0f64
+                for ii in 0u64..lbl_chunk.len() {
+                    let x_off = (r0 + ii) * d
+                    let x_row = xv[x_off..(x_off + d)]
+                    let best_c: u64 = 0u64
+                    let best_d = std.f64.INFINITY
+                    for c in 0u64..k {
+                        let c_off = c * d
+                        let d2 = sq_dist_f64(x_row, cv[c_off..(c_off + d)])
+                        if d2 < best_d { best_d = d2; best_c = c }
+                    }
+                    lbl_chunk[ii] = best_c
+                    loc_in = loc_in + best_d
+                }
+                let _ = loc_in
+            }
+        } else {
+            for i in 0u64..n {
+                let x_row = x.row(i)
+                let best_c: u64 = 0u64
+                let best_d = std.f64.INFINITY
+                for c in 0u64..k {
+                    let d2 = sq_dist_f64(x_row, centers.row(c))
+                    if d2 < best_d { best_d = d2; best_c = c }
+                }
+                labels[i] = best_c
+            }
+        }
+        // Recompute centroids + inertia
+        zero_f64(mut new_centers.slice_mut())
+        zero_u64(mut counts.items.slice_mut(0u64, k))
+        inertia = 0.0f64
+        for i in 0u64..n {
+            let c = labels[i]
+            counts[c] = counts[c] + 1u64
+            let x_row = x.row(i)
+            axpy_f64(1.0f64, x_row, mut new_centers.row_mut(c))
+            inertia = inertia + sq_dist_f64(x_row, centers.row(c))
+        }
+        let max_shift: f64 = 0.0f64
+        for c in 0u64..k {
+            if counts[c] > 0u64 {
+                scal_f64(1.0f64 / counts[c].to_f64(), mut new_centers.row_mut(c))
+                let shift = sq_dist_f64(new_centers.row(c), centers.row(c))
+                if shift > max_shift { max_shift = shift }
+                let ncr = new_centers.row(c)
+                let cr = centers.row_mut(c)
+                for j in 0u64..d { cr[j] = ncr[j] }
+            }
+        }
+        if max_shift <= tol * tol { break }
+    }
+    let _ = part_inertia
+    (centers, labels, inertia, iters)
+}
+
+pub fn KMeans.fit(mut est: KMeans, x: Matrix) needs { std.tasks.Tasks } {
+    for r in 0u64..est.n_init {
+        let (c, l, inr, it) = kmeans_once(x, est.k, est.max_iter, est.tol, est.seed + r * 9973u64)
+        if inr < est.inertia {
+            est.centroids = c
+            est.labels = l
+            est.inertia = inr
+            est.n_iter = it
+        }
+    }
+}
+
+pub fn KMeans.predict(est: KMeans, x: Matrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for i in 0u64..x.rows {
+        let row = x.row(i)
+        let best_c: u64 = 0u64
+        let best_d = std.f64.INFINITY
+        for c in 0u64..est.k {
+            let d2 = sq_dist_f64(row, est.centroids.row(c))
+            if d2 < best_d { best_d = d2; best_c = c }
+        }
+        out.push(best_c)
+    }
+    out
+}
+
+// ============================================================================
+// MiniBatchKMeans
+// ============================================================================
+pub struct MiniBatchKMeans {
+    pub k: u64,
+    pub batch_size: u64,
+    pub max_iter: u64,
+    pub seed: u64,
+    pub centroids: Matrix,
+}
+
+pub fn MiniBatchKMeans.new(k: u64, batch_size: u64, max_iter: u64, seed: u64) -> MiniBatchKMeans {
+    MiniBatchKMeans { k, batch_size, max_iter, seed, centroids: Matrix.zeros(0u64, 0u64) }
+}
+
+pub fn MiniBatchKMeans.fit(mut est: MiniBatchKMeans, x: Matrix) {
+    let n = x.rows
+    let d = x.cols
+    let rng = std.rand.seeded(est.seed)
+    let centers = kmeans_pp_init(x, est.k, mut rng)
+    let counts: Vec<f64> = Vec.filled<f64>(est.k, 0.0f64)
+    let bsz = std.num.min(est.batch_size, n)
+    for _ in 0u64..est.max_iter {
+        for _b in 0u64..bsz {
+            let i = rng.below(n)
+            let row = x.row(i)
+            let best_c: u64 = 0u64
+            let best_d = std.f64.INFINITY
+            for c in 0u64..est.k {
+                let d2 = sq_dist_f64(row, centers.row(c))
+                if d2 < best_d { best_d = d2; best_c = c }
+            }
+            counts[best_c] = counts[best_c] + 1.0f64
+            let eta = 1.0f64 / counts[best_c]
+            let cr = centers.row_mut(best_c)
+            for j in 0u64..d { cr[j] = cr[j] * (1.0f64 - eta) + row[j] * eta }
+        }
+    }
+    est.centroids = centers
+}
+
+pub fn MiniBatchKMeans.predict(est: MiniBatchKMeans, x: Matrix) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(x.rows)
+    for i in 0u64..x.rows {
+        let row = x.row(i)
+        let best_c: u64 = 0u64
+        let best_d = std.f64.INFINITY
+        for c in 0u64..est.k {
+            let d2 = sq_dist_f64(row, est.centroids.row(c))
+            if d2 < best_d { best_d = d2; best_c = c }
+        }
+        out.push(best_c)
+    }
+    out
+}
+
+// ============================================================================
+// DBSCAN (density-based clustering, labels: -1 = noise, 0.. = clusters)
+// ============================================================================
+pub fn dbscan_fit_predict(x: Matrix, eps: f64, min_samples: u64) -> Vec<i64> needs { std.tasks.Tasks } {
+    let n = x.rows
+    let eps2 = eps * eps
+    let dist2 = pairwise_sq_dist_par_f64(x, x)
+    let labels: Vec<i64> = Vec.filled<i64>(n, -2i64) // -2 = unvisited, -1 = noise
+    let cluster_id: i64 = 0i64
+    let queue: Vec<u64> = Vec.with_capacity<u64>(n)
+
+    for i in 0u64..n {
+        if labels[i] != -2i64 { continue }
+        let neighbors: Vec<u64> = Vec.new<u64>()
+        let r_off = i * n
+        for j in 0u64..n {
+            if dist2.data[r_off + j] <= eps2 { neighbors.push(j) }
+        }
+        if neighbors.len() < min_samples {
+            labels[i] = -1i64
+            continue
+        }
+        labels[i] = cluster_id
+        queue.clear()
+        for k in 0u64..neighbors.len() {
+            let nb = neighbors[k]
+            if nb != i { queue.push(nb) }
+        }
+        let head: u64 = 0u64
+        while head < queue.len() {
+            let q = queue[head]
+            head = head + 1u64
+            if labels[q] == -1i64 { labels[q] = cluster_id }
+            if labels[q] != -2i64 { continue }
+            labels[q] = cluster_id
+            let q_off = q * n
+            let q_nb: Vec<u64> = Vec.new<u64>()
+            for j in 0u64..n {
+                if dist2.data[q_off + j] <= eps2 { q_nb.push(j) }
+            }
+            if q_nb.len() >= min_samples {
+                for k in 0u64..q_nb.len() {
+                    if labels[q_nb[k]] < 0i64 { queue.push(q_nb[k]) }
+                }
+            }
+        }
+        cluster_id = cluster_id + 1i64
+    }
+    labels
+}
+
+// ============================================================================
+// AgglomerativeClustering (Ward / Single / Complete / Average linkage)
+// ============================================================================
+@derive(Copy)
+pub enum Linkage {
+    Ward,
+    Single,
+    Complete,
+    Average,
+}
+
+pub fn agglomerative_fit_predict(x: Matrix, n_clusters: u64, linkage: Linkage) -> Vec<u64> {
+    let n = x.rows
+    let d = x.cols
+    let active: Vec<bool> = Vec.filled<bool>(n, true)
+    let sizes: Vec<u64> = Vec.filled<u64>(n, 1u64)
+    let assign: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { assign.push(i) }
+    let centers = Matrix.clone_mat(x)
+    let n_alive = n
+
+    let dists = Matrix.filled(n, n, std.f64.INFINITY)
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let d2 = sq_dist_f64(x.row(i), x.row(j))
+            let v = match linkage {
+                .Ward => 0.5f64 * d2,
+                _ => std.f64.sqrt(d2),
+            }
+            dists.data[i * n + j] = v
+            dists.data[j * n + i] = v
+        }
+    }
+
+    while n_alive > n_clusters {
+        let best_i: u64 = 0u64
+        let best_j: u64 = 1u64
+        let best_d = std.f64.INFINITY
+        for i in 0u64..n {
+            if !active[i] { continue }
+            for j in (i + 1u64)..n {
+                if !active[j] { continue }
+                let dv = dists.data[i * n + j]
+                if dv < best_d {
+                    best_d = dv
+                    best_i = i
+                    best_j = j
+                }
+            }
+        }
+        // Merge best_j into best_i
+        let si = sizes[best_i].to_f64()
+        let sj = sizes[best_j].to_f64()
+        let s_new = si + sj
+        for c in 0u64..d {
+            centers.data[best_i * d + c] = (si * centers.data[best_i * d + c] + sj * centers.data[best_j * d + c]) / s_new
+        }
+        sizes[best_i] = sizes[best_i] + sizes[best_j]
+        active[best_j] = false
+        for p in 0u64..n {
+            if assign[p] == best_j { assign[p] = best_i }
+        }
+        for k in 0u64..n {
+            if !active[k] || k == best_i { continue }
+            let nd = match linkage {
+                .Single => std.f64.min(dists.data[best_i * n + k], dists.data[best_j * n + k]),
+                .Complete => std.f64.max(dists.data[best_i * n + k], dists.data[best_j * n + k]),
+                .Average => (si * dists.data[best_i * n + k] + sj * dists.data[best_j * n + k]) / s_new,
+                .Ward => {
+                    let sk = sizes[k].to_f64()
+                    let d2 = sq_dist_f64(centers.row(best_i), centers.row(k))
+                    (s_new * sk / (s_new + sk)) * d2
+                }
+            }
+            dists.data[best_i * n + k] = nd
+            dists.data[k * n + best_i] = nd
+        }
+        n_alive = n_alive - 1u64
+    }
+    // Remap cluster ids to 0..n_clusters
+    let lut: Map<u64, u64> = Map.new<u64, u64>()
+    let next_id: u64 = 0u64
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let a = assign[i]
+        let cid = match lut.lookup(a) {
+            .Some(v) => v,
+            .None => {
+                let v = next_id
+                lut.insert(a, v)
+                next_id = next_id + 1u64
+                v
+            }
+        }
+        out.push(cid)
+    }
+    out
+}
+
+// ============================================================================
+// SpectralClustering (RBF affinity + normalized graph Laplacian + KMeans)
+// ============================================================================
+pub fn spectral_clustering(x: Matrix, n_clusters: u64, gamma: f64, seed: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let n = x.rows
+    let w_mat = kernel_matrix_par(x, x, .Rbf, gamma, 3u64, 0.0f64)
+    for i in 0u64..n { w_mat.data[i * n + i] = 0.0f64 }
+    let inv_sqrt_d: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        let deg = sum_f64(w_mat.row(i))
+        inv_sqrt_d.push(if deg > 1e-12f64 { 1.0f64 / std.f64.sqrt(deg) } else { 0.0f64 })
+    }
+    // Normalized affinity M = D^(-1/2) W D^(-1/2); top-k eigenvectors correspond to smallest Laplacian eigenvalues!
+    let m_mat = Matrix.zeros(n, n)
+    for i in 0u64..n {
+        for j in 0u64..n {
+            m_mat.data[i * n + j] = w_mat.data[i * n + j] * inv_sqrt_d[i] * inv_sqrt_d[j]
+        }
+    }
+    let (_, evecs) = eigh_jacobi(m_mat.view(), n, 60u64)
+    let emb = Matrix.zeros(n, n_clusters)
+    for i in 0u64..n {
+        let off = i * n_clusters
+        for j in 0u64..n_clusters { emb.data[off + j] = evecs.data[i * n + j] }
+        let row = emb.row(i)
+        let nrm = std.f64.sqrt(dot_f64(row, row))
+        if nrm > 1e-12f64 { scal_f64(1.0f64 / nrm, mut emb.row_mut(i)) }
+    }
+    let km = KMeans.new(n_clusters, 100u64, 5u64, seed)
+    km.fit(emb)
+    km.labels
+}
