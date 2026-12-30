@@ -1,0 +1,17 @@
+[book]
+title = "blood_sklearn"
+description = "Pure-Blood machine learning library with AVX2/FMA SIMD, multi-threaded BLAS, Blood-Book tutorials, and optional CUDA GPU backend."
+authors = ["Sourodip Roy"]
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/Sourodip-1/blood-sklearn"
+edit-url-template = "https://github.com/Sourodip-1/blood-sklearn/edit/main/{path}"
+site-url = "/blood-sklearn/"

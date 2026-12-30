@@ -124,7 +124,8 @@ Pure Blood wins **14 / 15** CPU benchmarks decisively (up to **213×** on `Isola
   - `tests.blood` — Comprehensive unit test suites covering every module
   - `ergonomics_tests.blood` — Tests for v0.2 ergonomic APIs and CSV loading
 - `notebooks/` — 5 runnable `Blood-Book` (`.bbook`) tutorials using `blood_sklearn` v0.2 + `blood_viz`
-- `docs/` — Minimal Markdown docs (readable on GitHub) + prebuilt static HTML website (`index.html`, ready for GitHub Pages `/docs`)
+- `docs/` — Minimal Markdown docs (readable on GitHub and built into a website via `book.toml` + `mdbook`)
+- `.github/workflows/mdbook.yml` — GitHub Actions workflow deploying mdBook to GitHub Pages
 - `cuda/` — Vendored zero-header CUDA Driver + NVRTC + cuBLAS shim (`allow_ffi: true`)
 - `gpu_sklearn/` — Optional GPU estimators (`gpu_kmeans_fit`, `gpu_mlp_train`, `gpu_ridge_fit`, `gpu_logreg_fit`, `gpu_kernel_ridge_fit`, `gpu_pca_fit`, `gpu_knn_predict`)
 - `examples/` — Real dataset verification (`breast_cancer`, `wine`, `digits`, `diabetes`) + 15-workload CPU benchmark suite
@@ -133,8 +134,8 @@ Pure Blood wins **14 / 15** CPU benchmarks decisively (up to **213×** on `Isola
 
 ## Documentation
 - Browse on GitHub: [docs/README.md](docs/README.md)
-- Static website (GitHub Pages source: `main` → `/docs`): [docs/index.html](docs/index.html)
-- Rebuild website after editing docs: `python3 scripts/build_docs_site.py`
+- mdBook website: built and deployed automatically via [.github/workflows/mdbook.yml](.github/workflows/mdbook.yml) (enable **Settings → Pages → Source: GitHub Actions**)
+- Local preview: `mdbook serve --open` (uses [book.toml](book.toml) and [docs/SUMMARY.md](docs/SUMMARY.md))
 - Interactive tutorials: run with [`blood_book`](../blood_book/) (`./blood-book serve notebooks/01_classification.bbook`) and [`blood_viz`](../blood_viz/) inline SVG plots.
 
 ## Setup & Usage
