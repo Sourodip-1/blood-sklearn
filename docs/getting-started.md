@@ -15,7 +15,7 @@ Or add it directly in `package.blood`:
 Dep {
     name: "blood_sklearn"
     source: .Git {
-        url: "https://github.com/Sourodip-1/blood-blood_sklearn.git"
+        url: "https://github.com/Sourodip-1/blood-sklearn.git"
         tag: "v0.1.0"
         path: "blood_sklearn"
     }
